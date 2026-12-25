@@ -161,5 +161,24 @@ is(a2.targetZones.every(z => z.group === (z.reach.ratio > 1 ? 'far' : z.net.rr <
 is(a2.stopZones.every(z => z.pays > 100 && z.costR > 0 && z.why.length > 3), 'every stop zone says what it costs and where it pays');
 is(!PC.analyse({ side: 'long', entry: 100, stop: 102, atrV: 2, lv: lv2, tfName: '1h', fmt, when }).targetZones.some(z => z.net), 'no payoff shown for a stop on the wrong side');
 
+// US liquidity: the weekly reading, its date and when it goes out of date
+{ const D = 864e5, wed = Date.UTC(2026, 11, 16), day = t => new Date(t).toISOString().slice(0, 10), mk = (n, f) => Array.from({ length: n }, (_, i) => { const t = wed - (n - 1 - i) * 7 * D; return [day(t), ...f(i, n), day(t + D)]; });
+  const W = mk(20, (i, n) => [6700000 + i * 1000, 850000, 5]), at = (y, m, d, h = 0) => PC.liquidityAt(W, Date.UTC(y, m - 1, d, h));
+  let r = at(2026, 12, 19); is(r.state === 'ok' && r.date === '2026-12-16' && r.dir === 'up', 'Saturday 00:00 UTC uses that week\'s Wednesday'); near(r.chg, 8, 1e-9, 'change is against 8 weeks earlier'); near(r.now.net, 6719 - 850 - 5, 1e-9, 'net = Fed assets - Treasury cash - reverse repo'); is(r.then.date === '2026-10-21', 'and the comparison week is 8 weeks back');
+  r = at(2026, 12, 18, 23); is(r.date === '2026-12-09' && r.state === 'ok', 'the hour before, last week\'s reading still holds, so nothing is used early');
+  is(at(2026, 12, 25, 23).state === 'ok', 'it holds to the end of the week'); r = at(2026, 12, 26); is(r.state === 'late' && r.dir === 'up' && r.due === '2026-12-23' && r.date === '2026-12-16', 'one missing week: last reading, marked late');
+  r = at(2027, 1, 2); is(r.state === 'old' && r.dir === null, 'two missing weeks: no direction at all'); is(PC.liquidityAt(W, Date.UTC(2020, 0, 1)) === null && PC.liquidityAt([], wed) === null && PC.liquidityAt(null, wed) === null, 'no reading before the figures start or without them');
+  is(PC.liquidityAt(W, Date.UTC(2026, 7, 29)) === null, 'and none without a week 8 weeks earlier'); is(PC.liquidityAt(mk(20, i => [6700000, 850000 + i * 1000, 5]), Date.UTC(2026, 11, 20)).dir === 'down', 'more Treasury cash is falling liquidity'); is(PC.liquidityAt(mk(20, () => [6700000, 850000, 5]), Date.UTC(2026, 11, 20)).dir === 'down', 'no change does not count as rising');
+  const L = (side, dir) => PC.withLiquidity({ side, liq: dir && { dir } }); is(L('long', 'up') && L('short', 'down') && L('long', 'down') === false && L('short', 'up') === false && L('long') === null, 'with and against');
+  const tr = (w, n, x) => Array.from({ length: n }, (_, i) => ({ side: 'long', entry: 100, stop: 99, exit: i % 2 ? 100 + x : 99, qty: 1, fees: 0, liq: { dir: w ? 'up' : 'down' } }));
+  let q = PC.liquidityRecord([...tr(1, 19, 3), ...tr(0, 25, 1), { side: 'long', entry: 100, stop: 99, exit: 101, qty: 1 }]); is(!q.enough && q.with.n === 19 && q.tagged === 44 && q.diff === undefined, 'no comparison before 20 on each side; trades without a reading are left out');
+  q = PC.liquidityRecord([...tr(1, 20, 3), ...tr(0, 20, 1)]); is(q.enough, 'comparison from 20 each'); near(q.diff, 1 - 0, 1e-9, 'difference in average R'); near(q.with.win, 0.5, 1e-9, 'win rate');
+  // the weekly job's file builder
+  const U = require('./tools/update-liquidity.js'), rows = (n, f) => 'observation_date,X\n' + Array.from({ length: n }, (_, i) => f(i)).join('\n'), wk = i => day(wed - (69 - i) * 7 * D);
+  const fa = U.parse(rows(70, i => `${wk(i)},${6700000 + i}`), 'a'), tg = U.parse(rows(70, i => `${wk(i)},850000`), 'b'), rp = U.parse(rows(490, i => `${day(wed + 2 * D - (489 - i) * D)},${i % 7 === 0 ? '.' : i}`), 'c'), B = U.build(fa, tg, rp);
+  is(B.length === 70 && B[69][0] === '2026-12-16' && B[69][4] <= '2026-12-17', 'builder: one row a week, reverse repo no later than Thursday'); let bad = 0; for (const f of [() => U.parse('<html>', 'x'), () => U.check(B.slice(0, 10)), () => U.check(B.map(w => [w[0], w[1] / 1000, w[2], w[3], w[4]]))]) try { f(); } catch (e) { bad++; } U.check(B); is(bad === 3, 'builder refuses a web page, a short file and a change of units');
+  const J = JSON.parse(require('fs').readFileSync(__dirname + '/liquidity.json', 'utf8')); U.check(J.weeks); is(J.weeks.every((w, i) => !i || Date.parse(w[0]) - Date.parse(J.weeks[i - 1][0]) === 7 * D), 'saved file: every week present');
+}
+
 console.log(fails ? `\n${fails} FAILED` : '\nAll maths checks passed');
 process.exit(fails ? 1 : 0);

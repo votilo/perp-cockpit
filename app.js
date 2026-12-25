@@ -163,6 +163,47 @@ async function loadCandles(sym) {
 }
 const closed = (c, k) => (c || []).filter(x => x.t + TFS[k].ms <= (snapAt || Date.now()));
 
+// ---------- US liquidity: weekly figures saved next to the page by a job on GitHub (FRED can't be read from a browser) ----------
+let liq = store.get('pc-liq', null), liqTried = 0;
+const LIQ_URLS = ['liquidity.json', 'https://raw.githubusercontent.com/votilo/perp-cockpit/main/liquidity.json'];
+const liqOk = x => Array.isArray(x?.weeks) && x.weeks.length > 9 && x.weeks.every(w => /^\d{4}-\d\d-\d\d$/.test(w[0]) && [1, 2, 3].every(k => fin(w[k])));
+const lastWeek = x => x.weeks[x.weeks.length - 1][0];
+if (!liqOk(liq)) liq = null;
+async function loadLiq(force) {
+  if (!force && Date.now() - liqTried < 36e5) return;
+  liqTried = Date.now();
+  const got = (await Promise.all(LIQ_URLS.map(u => j(u).catch(() => null)))).filter(liqOk).concat(liq || []);
+  if (got.length) { liq = got.reduce((a, b) => lastWeek(b) > lastWeek(a) ? b : a); store.set('pc-liq', liq); }
+  renderLiq(); noteLiq();
+}
+const liqNow = () => liq ? PC.liquidityAt(liq.weeks, Date.now()) : null;
+const fDay = d => new Date(d + 'T12:00:00Z').toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: 'UTC', ...(Math.abs(Date.now() - Date.parse(d)) > 3e10 ? { year: 'numeric' } : {}) });
+const WAY = { up: 'rising', down: 'falling' };
+// What a trade gets stamped with: the reading that applied on its own date. Stock perps and out-of-date figures get none.
+function liqFor(sym, date) {
+  const t = Date.parse(date), r = liq && !info(sym).stock && fin(t) ? PC.liquidityAt(liq.weeks, Math.min(t, Date.now())) : null;
+  return r?.dir ? { dir: r.dir, chg: Math.round(r.chg * 10) / 10, asOf: r.date } : null;
+}
+function renderLiq() {
+  $('d-liq').hidden = info(S.sym).stock;
+  const r = liqNow(), show = (t, x) => { $('liqTitle').textContent = t; $('liqSum').textContent = x; };
+  if (!r) { show('US liquidity: no reading', liqTried ? "The figures didn't load. Try Refresh." : 'Reading the figures…'); $('liqBody').innerHTML = ''; return; }
+  const side = `${PC.withLiquidity({ side: S.side, liq: { dir: r.dir } }) ? 'with' : 'against'} your ${S.side}`, bn = x => fu(x, 0), move = r.chg == null ? '' : `${r.chg >= 0 ? 'Up' : 'Down'} $${bn(Math.abs(r.chg))}bn in 8 weeks.`;
+  if (r.state === 'old') show('US liquidity: out of date', `The last figures are for ${fDay(r.date)}, so there is no reading.`);
+  else if (r.state === 'late') show(`US liquidity was last ${WAY[r.dir]}, ${side}`, `Fed figures for ${fDay(r.date)}. Newer ones are due.`);
+  else show(`US liquidity is ${WAY[r.dir]}, ${side}`, `${move} Fed figures for ${fDay(r.date)}.`);
+  const row = (n, k, me) => `<tr class="${me ? 'me' : ''}"><td>${n}</td><td>${bn(r.now[k])}</td><td>${bn(r.then[k])}</td><td>${fsign(r.now[k] - r.then[k], 0)}</td></tr>`;
+  setHtml('liqBody', `<p><b>For information. It is not a proven edge.</b> On past BTC and ETH prices, random 4h trades taken with liquidity made about 14 per 100 risked at 3 to 1, while all of them together lost 2. Nearly all of the gain came from longs, and 2026 was a loss of 15. On 1h they lost about 1.</p>
+    <p>Between 2020 and 2026 BTC rose 1.25% in an average week with liquidity rising and 0.13% with it falling. Luck does that well about 1 time in 10, and the gap was gone after 2022.${/^(BTC|ETH)USDT$/.test(S.sym) ? '' : ' Only BTC and ETH were tested.'}</p>
+    ${r.then ? `<table><thead><tr><th>$bn</th><th>${fDay(r.date)}</th><th>${fDay(r.then.date)}</th><th>Change</th></tr></thead><tbody>${row('Fed assets', 'fed')}${row('Less Treasury cash', 'tga')}${row('Less reverse repo', 'rrp')}${row('Net liquidity', 'net', true)}</tbody></table>` : ''}
+    ${how('liq', ['Net liquidity = Fed total assets − the Treasury\'s cash account at the Fed − overnight reverse repo', r.then && r.dir ? `${fu(r.now.net, 1)} − ${fu(r.then.net, 1)} = ${fsign(r.chg, 1)}bn against 8 weeks earlier, so it is ${WAY[r.dir]}` : '',
+      'With liquidity means a long while it is rising or a short while it is falling. It never passes or fails a trade.',
+      'Read once a week, Saturday 00:00 UTC, and held until the next Saturday, the same way it was tested. Wednesday figures for the Fed and Treasury, Thursday for reverse repo.',
+      `Source: Federal Reserve figures from FRED (WALCL, WTREGEN, RRPONTSYD). They come out on Thursdays, or a few days later around holidays. This copy was saved ${fT(Date.parse(liq.updated))}.`,
+      r.state === 'ok' ? 'These are the latest figures that apply this week.' : `Figures for ${fDay(r.due)} have not arrived. ${r.state === 'late' ? 'After one more missed week this line stops giving a direction.' : 'More than one week is missing, so no direction is shown or saved with your trades.'}`,
+      'Test: BTC and ETH, 2020 to 2026, 2 ATR stop on 4h, 0.055% a side and real funding. 8 weeks was picked on 2011 to 2019 only. 4 of the 24 trade filters tried did this well, so the best one is flattered.'])}`);
+}
+
 // ---------- state ----------
 const S = Object.assign({ sym: 'BTCUSDT', side: 'long', mode: 'isolated', risk: '100', riskUnit: 'usdt', account: '2000', fee: '0.055', hold: '', minRr: '3', tf: '60', lev: {}, recent: [] },
   store.get('pc-settings', {}));
@@ -211,7 +252,7 @@ const fq = q => fp(q, info(S.sym).qtyStep > 0 ? qtyDp() : q >= 1000 ? 0 : q >= 1
 // ---------- loading ----------
 async function load(first) {
   const seq = ++loadSeq, sym = S.sym;
-  $('status').textContent = `Reading ${sym}…`;
+  $('status').textContent = `Reading ${sym}…`; loadLiq(first);
   if (first) { try { await loadInstruments(); fillSymbols(); } catch (e) { fillSymbols(); } }
   const [res, cnd] = await Promise.all([
     Promise.all(VENUES.map(v => READ[v](sym).then(d => ({ v, ok: true, d })).catch(e => ({ v, ok: false, why: /not listed/.test(e.message) ? 'not listed' : 'unavailable' })))),
@@ -310,7 +351,7 @@ function currentPlan() {
   return p;
 }
 
-function renderRisk() { renderNumbers(); renderAnalysis(); }
+function renderRisk() { renderNumbers(); renderAnalysis(); renderLiq(); }
 function renderNumbers() {
   document.querySelectorAll('.seg.long button').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.side));
   document.querySelectorAll('#modeSeg button').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.mode));
@@ -671,8 +712,15 @@ const nowLocal = () => { const d = new Date(Date.now() - new Date().getTimezoneO
 function fillForm(t) {
   $('jDate').value = t.date || nowLocal(); $('jSym').value = t.sym || S.sym; $('jSide').value = t.side || 'long';
   for (const [k, id] of [['entry', 'jEntry'], ['stop', 'jStop'], ['target', 'jTarget'], ['exit', 'jExit'], ['qty', 'jQty'], ['fees', 'jFees']]) $(id).value = t[k] ?? '';
-  $('jTags').value = (t.tags || []).join(', '); $('jWhy').value = t.why || '';
+  $('jTags').value = (t.tags || []).join(', '); $('jWhy').value = t.why || ''; noteLiq();
 }
+// The reading saved with the trade in the form. An edit keeps what was saved unless you change the date or the symbol.
+function formLiq() {
+  const was = editId && J.find(x => x.id === editId), date = $('jDate').value || nowLocal(), sym = $('jSym').value.trim().toUpperCase();
+  return was && was.date === date && was.sym === sym ? was.liq || null : liqFor(sym, date);
+}
+const liqTxt = t => `US liquidity ${WAY[t.liq.dir]} on ${fDay(t.liq.asOf)}, ${PC.withLiquidity(t) ? 'with' : 'against'} this trade`;
+function noteLiq() { const l = formLiq(); $('jLiq').textContent = l ? `Saved with it: ${liqTxt({ side: $('jSide').value, liq: l })}.` : 'No liquidity reading for this trade.'; }
 function readForm() {
   return { date: $('jDate').value || nowLocal(), sym: $('jSym').value.trim().toUpperCase(), side: $('jSide').value,
     entry: num($('jEntry').value), stop: num($('jStop').value), target: num($('jTarget').value), exit: num($('jExit').value), qty: num($('jQty').value), fees: num($('jFees').value) ?? 0,
@@ -701,7 +749,7 @@ function renderJournal() {
     const n = x => fu(x, dpN(x));
     return `<div class="trade"><div class="a"><span>${esc(t.sym)} <span class="${t.side === 'long' ? 'pos' : 'neg'}">${t.side}</span></span><span class="${r.open ? 'soft' : r.win ? 'pos' : 'neg'}">${r.open ? 'Open' : `${fsign(r.rn, 2)}R${r.pnl != null ? `, ${fsign(r.pnl)}` : ''}`}</span></div>
       <p>${esc(new Date(t.date).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }))}. In at ${n(t.entry)}${t.exit ? `, out at ${n(t.exit)}` : ''}, stop ${n(t.stop)}${t.target ? `, target ${n(t.target)}` : ''}${t.qty ? `, size ${t.qty}` : ''}.</p>
-      ${t.why ? `<p style="white-space:pre-wrap;color:var(--ink)">${esc(t.why)}</p>` : ''}${(t.tags || []).length ? `<p>${esc(t.tags.join(', '))}</p>` : ''}
+      ${t.why ? `<p style="white-space:pre-wrap;color:var(--ink)">${esc(t.why)}</p>` : ''}${(t.tags || []).length ? `<p>${esc(t.tags.join(', '))}</p>` : ''}${PC.withLiquidity(t) != null ? `<p>${esc(liqTxt(t))}</p>` : ''}
       <div class="btns"><button class="plain" data-e="${t.id}" type="button">${r.open ? 'Close or edit' : 'Edit'}</button><button class="plain" data-d="${t.id}" type="button">Delete</button></div></div>`;
   }).join('') : '<p>No trades yet. Set one up on Plan and tap Log this setup, or log one here.</p>';
   const tags = {};
@@ -711,11 +759,16 @@ function renderJournal() {
     const a = tags[g], w = a.filter(s => s.win).length, rs = a.map(s => s.rn).filter(fin);
     return `<tr><td>${esc(g)}</td><td>${a.length}</td><td>${pct(w / a.length * 100, 0)}</td><td>${rs.length ? fsign(avg(rs), 2) : '–'}</td><td>${fsign(a.reduce((q, s) => q + (s.pnl || 0), 0))}</td></tr>`;
   }).join('')}</tbody></table></div>` : '';
+  const q = PC.liquidityRecord(J), line = (n, s) => `<tr><td>${n}</td><td>${s.n}</td><td>${pct(s.win * 100, 0)}</td><td>${fsign(s.mean, 2)}</td></tr>`;
+  $('jLiqBox').innerHTML = !q.tagged ? '' : `<h2 class="sec" style="margin:22px 0 4px">With and against US liquidity</h2>${!q.enough ? `<p>${q.with.n} closed with it, ${q.against.n} against it. Each side needs ${q.need} before comparing them says much.</p>`
+    : `<table><thead><tr><th></th><th>Trades</th><th>Wins</th><th>Average R</th></tr></thead><tbody>${line('With it', q.with)}${line('Against it', q.against)}</tbody></table>
+      <p style="margin-top:8px">Trades with liquidity did ${fu(Math.abs(q.diff))}R ${q.diff >= 0 ? 'better' : 'worse'} on average. ${q.lo > 0 || q.hi < 0 ? 'That is more than luck usually explains.' : 'That is still within what luck alone can do.'}</p>
+      ${how('liqrec', [`Difference ${fsign(q.diff)}R after costs, likely range ${fsign(q.lo)}R to ${fsign(q.hi)}R (± 1.96 standard errors)`, 'Counts closed trades with a stop and a saved reading. Several trades in the same week share one reading, so the real uncertainty is wider than this.'])}`}`;
 }
-const CSV_COLS = ['date', 'symbol', 'side', 'entry', 'stop', 'exit', 'qty', 'fees', 'r', 'pnl', 'tags', 'reason', 'target', 'r_after_costs'];
+const CSV_COLS = ['date', 'symbol', 'side', 'entry', 'stop', 'exit', 'qty', 'fees', 'r', 'pnl', 'tags', 'reason', 'target', 'r_after_costs', 'liquidity', 'liquidity_change_bn', 'liquidity_date'];
 function toCSV() {
   const q = v => { const s = String(v ?? ''); return /[",\n\r]/.test(s) || /^[=+\-@]/.test(s) && isNaN(+s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  return [CSV_COLS.join(','), ...J.map(t => { const r = PC.tradeStats(t); return [t.date, t.sym, t.side, t.entry, t.stop, t.exit ?? '', t.qty, t.fees, r.r == null ? '' : r.r.toFixed(3), r.pnl == null ? '' : r.pnl.toFixed(2), (t.tags || []).join('; '), t.why, t.target ?? '', r.rn == null ? '' : r.rn.toFixed(3)].map(q).join(','); })].join('\n');
+  return [CSV_COLS.join(','), ...J.map(t => { const r = PC.tradeStats(t); return [t.date, t.sym, t.side, t.entry, t.stop, t.exit ?? '', t.qty, t.fees, r.r == null ? '' : r.r.toFixed(3), r.pnl == null ? '' : r.pnl.toFixed(2), (t.tags || []).join('; '), t.why, t.target ?? '', r.rn == null ? '' : r.rn.toFixed(3), WAY[t.liq?.dir] ?? '', t.liq?.chg ?? '', t.liq?.asOf ?? ''].map(q).join(','); })].join('\n');
 }
 function parseCSV(text) {
   const rows = []; let row = [], f = '', q = false;
@@ -750,7 +803,7 @@ function bind() {
     if (id === 'lev' && num($('lev').value)) S.lev[S.sym] = num($('lev').value);
     save(); renderRisk(); renderCarry();
   });
-  $('refresh').onclick = () => load();
+  $('refresh').onclick = () => { liqTried = 0; load(); };
   $('tfSeg').addEventListener('click', e => { const v = e.target.dataset.v; if (v) { S.tf = v; save(); renderHold(); renderPlan(); } });
   $('t-risk').addEventListener('click', e => {
     const use = e.target.closest('button[data-use]'), set = e.target.closest('button[data-set]'), pk = e.target.closest('button[data-pick]');
@@ -767,19 +820,20 @@ function bind() {
     showTab('jour'); $('jWhy').focus(); window.scrollTo({ top: 0 });
   };
   $('jSave').onclick = () => {
-    const t = readForm();
+    const t = readForm(), l = formLiq(); t.liq = l || undefined;
     if (!t.sym || !(t.entry > 0) || !(t.stop > 0)) { jMsg('A trade needs a symbol, an entry and a stop.'); return; }
     if (editId) { const k = J.findIndex(x => x.id === editId); if (k >= 0) J[k] = { ...J[k], ...t }; }
     else J.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ...t });
     saveJ(); renderRisk(); closeForm(); jMsg('Trade saved.'); renderJournal();
   };
+  for (const id of ['jDate', 'jSym', 'jSide']) $(id).addEventListener('input', noteLiq);
   $('jNew').onclick = () => { editId = null; openForm('Log a trade', {}); };
   $('jCancel').onclick = closeForm;
   $('jList').addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.d && !b.dataset.sure) { b.dataset.sure = 1; b.textContent = 'Tap again to delete'; setTimeout(() => { if (b.isConnected) { delete b.dataset.sure; b.textContent = 'Delete'; } }, 4000); return; }
     if (b.dataset.d) { J = J.filter(x => x.id !== b.dataset.d); saveJ(); renderJournal(); }
-    if (b.dataset.e) { const t = J.find(x => x.id === b.dataset.e); if (t) { openForm('Edit trade', t); editId = t.id; $('jForm').scrollIntoView?.({ block: 'start' }); if (!t.exit) $('jExit').focus({ preventScroll: true }); } }
+    if (b.dataset.e) { const t = J.find(x => x.id === b.dataset.e); if (t) { editId = t.id; openForm('Edit trade', t); $('jForm').scrollIntoView?.({ block: 'start' }); if (!t.exit) $('jExit').focus({ preventScroll: true }); } }
   });
   $('jExport').onclick = () => {
     const blob = new Blob([toCSV()], { type: 'text/csv' }), a = document.createElement('a');
@@ -794,6 +848,7 @@ function bind() {
     for (const r of rows) {
       const g = k => ix(k) >= 0 ? r[ix(k)] : '';
       const t = { date: g('date'), sym: g('symbol').toUpperCase(), side: g('side') === 'short' ? 'short' : 'long', entry: num(g('entry')), stop: num(g('stop')), target: num(g('target')), exit: num(g('exit')), qty: num(g('qty')), fees: num(g('fees')) ?? 0, tags: g('tags').split(/[;,]/).map(s => s.trim()).filter(Boolean), why: g('reason') };
+      const lq = { rising: 'up', falling: 'down' }[g('liquidity').trim().toLowerCase()], ld = g('liquidity_date').trim(); if (lq && /^\d{4}-\d\d-\d\d$/.test(ld)) t.liq = { dir: lq, chg: num(g('liquidity_change_bn')), asOf: ld };
       if (!t.sym || !(t.entry > 0) || !(t.stop > 0)) continue;
       if (J.some(x => x.date === t.date && x.sym === t.sym && x.entry === t.entry && x.side === t.side)) continue;
       J.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ...t }); added++;

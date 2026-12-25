@@ -1,0 +1,32 @@
+name: Liquidity figures
+
+# The Fed publishes on Thursday afternoon in New York, or up to a few days later around holidays.
+on:
+  schedule:
+    - cron: "10 22 * * 1,4,5"   # Monday, Thursday, Friday 22:10 UTC
+    - cron: "10 3 * * 2,5,6"    # and five hours later, in case a figure or a run was late
+  workflow_dispatch:
+  push:
+    paths: ["tools/update-liquidity.js", ".github/workflows/liquidity.yml"]
+
+permissions:
+  contents: write
+
+concurrency: liquidity
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: node tools/update-liquidity.js
+      - name: Save if the figures changed
+        run: |
+          git add liquidity.json
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Liquidity figures"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push

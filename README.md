@@ -7,9 +7,12 @@ A read-only page to open before a perpetual futures trade. No API keys, no order
 - **Plan, asymmetry after costs:** what a win pays against what a stop-out costs once fees (at each exit price) and funding over your hold are in, checked against a minimum reward to risk you set (default 3 to 1). Next to it: the win rate you need, the win rate chance alone gives, a table showing that a farther target is no edge by itself, losing runs against your account, and all-out against part-off exits.
 - **Plan, setup analysis:** ATR on 15m/1h/4h/1d; stop zones (2 ATR first on 15m and 1h, then 1 and 1.5 ATR and just past levels at least 1 ATR away), each led by its cost and with the price where it starts to pay your minimum; target zones from swing, daily and weekly highs and lows, prior day and week, and round numbers, grouped by what they pay after costs and whether they are reachable in your hold; a candle chart; and a 10-point pre-trade checklist. Every zone and check opens to show the inputs, formula, rule and data time behind it. Candles from Bybit, OKX as fallback.
 - **Plan, sizing:** position size so that a stop-out, fees included, costs the risk you typed; margin; liquidation price from Bybit's published formula (isolated) or a single-position cross estimate; stop-to-liquidation distance; take-profit levels.
+- **Plan, US liquidity:** one line under the answer says whether US net liquidity is rising or falling and whether that is with or against your side. It opens to the figures, their dates, the workings and the caveat. It is information only: it never passes or fails a trade.
 - **Funding:** live funding on Bybit, OKX, Bitget, Deribit and Binance, and what holding your position for a day or a week costs or pays.
 - **Market:** open interest and its 24h change, funding against its 7-day average, perp premium to index, account long/short ratio.
 - **Journal:** trades saved in your browser (localStorage), with their target, win rate, average R after costs, P&L, CSV export and import. The checklist only judges a target by closed trades aimed about as far, and only from 20 of them.
+
+Each logged trade also keeps the liquidity reading that applied on its date, in the CSV too. Trades logged before this have none and still work. The Journal compares trades with and against liquidity once each side has 20 closed.
 
 Bybit is the primary venue: maintenance margin comes from its public risk-limit tiers, and its stock perps appear in the symbol list. All data is read from public endpoints in your browser. Liquidation prices are estimates; the exchange's position tab is the final word. For information only, not investment advice.
 
@@ -25,6 +28,12 @@ The rules were tested on random entries, long and short, on Binance BTC and ETH 
 - **Levels are landmarks.** They did no better than random prices as stops or turning points, so they no longer pass or fail a trade.
 - **Hold follows the chart** when left blank: 12h on 15m, 36h on 1h, 96h on 4h, about how long winning 3 to 1 trades took.
 - **A suggested stop past liquidation says what leverage fits.**
+
+## US liquidity
+
+Net liquidity = Fed total assets - Treasury cash - overnight reverse repo, read once a week (Saturday 00:00 UTC, that week's Wednesday figures, Thursday for reverse repo) and compared with 8 weeks earlier. This is the rule that was backtested, and it is not a proven edge.
+
+FRED can't be read from a web page, so `.github/workflows/liquidity.yml` runs `tools/update-liquidity.js` on GitHub after each Fed release and saves `liquidity.json` here when the figures change. No key is needed. The page always shows the date of its figures. If a week is missing it says newer ones are due, and after two missing weeks it stops giving a direction. To refresh by hand: Actions, Liquidity figures, Run workflow.
 
 ## Assumptions worth knowing
 

@@ -218,6 +218,31 @@
   }
 
 
+  // ---------- US liquidity: the rule from the backtest ----------
+  /* Net liquidity = Fed total assets - Treasury cash - overnight reverse repo. Read once a week, on Saturday 00:00 UTC, from that week's
+     Wednesday figures (reverse repo: Thursday), and compared with 8 weeks earlier. Higher is rising. It holds until the next Saturday.
+     weeks: [[wednesday, fed $m, treasury $m, reverse repo $bn, reverse repo date]] ascending.
+     state: ok = this week's reading; late = one week's figures are missing, so this is last week's; old = more than that, no direction given. */
+  const DAY = 864e5, LIQ_WEEKS = 8, isoDay = t => new Date(t).toISOString().slice(0, 10), dayMs = d => Date.parse(d + 'T00:00:00Z');
+  function liquidityAt(weeks, now) {
+    if (!weeks || !weeks.length || !fin(now)) return null;
+    const by = new Map(weeks.map(w => [w[0], w])), day = Math.floor(now / DAY), sat = (day - (day + 5) % 7) * DAY, due = isoDay(sat - 3 * DAY);   // day 0 was a Thursday, day 2 a Saturday
+    const cur = by.get(due) || [...weeks].reverse().find(w => w[0] < due); if (!cur) return null;
+    const missed = Math.round((dayMs(due) - dayMs(cur[0])) / (7 * DAY)), at = w => ({ date: w[0], fed: w[1] / 1e3, tga: w[2] / 1e3, rrp: w[3], rrpDate: w[4], net: w[1] / 1e3 - w[2] / 1e3 - w[3] });
+    const now_ = at(cur), old = by.get(isoDay(dayMs(cur[0]) - LIQ_WEEKS * 7 * DAY)); if (!old && missed < 2) return null;
+    const state = missed >= 2 ? 'old' : missed ? 'late' : 'ok', then = old ? at(old) : null, chg = then ? now_.net - then.net : null;
+    return { state, date: cur[0], due, now: now_, then, chg, dir: state === 'old' ? null : chg > 0 ? 'up' : 'down' };
+  }
+  const withLiquidity = t => t.liq && (t.liq.dir === 'up' || t.liq.dir === 'down') ? (t.side === 'short') === (t.liq.dir === 'down') : null;
+  /* Your closed trades taken with liquidity against those taken against it. Says nothing until both sides have 20. */
+  function liquidityRecord(trades) {
+    const side = w => { const s = trades.filter(t => withLiquidity(t) === w).map(tradeStats).filter(x => !x.open && fin(x.rn)), n = s.length, m = n ? s.reduce((a, x) => a + x.rn, 0) / n : null;
+      return { n, win: n ? s.filter(x => x.win).length / n : null, mean: m, v: n > 1 ? s.reduce((a, x) => a + (x.rn - m) ** 2, 0) / (n - 1) / n : null }; };
+    const a = side(true), b = side(false), enough = a.n >= MIN_SAMPLE && b.n >= MIN_SAMPLE, out = { with: a, against: b, need: MIN_SAMPLE, enough, tagged: trades.filter(t => withLiquidity(t) != null).length };
+    if (enough) { const h = 1.96 * Math.sqrt(a.v + b.v); out.diff = a.mean - b.mean; out.lo = out.diff - h; out.hi = out.diff + h; }
+    return out;
+  }
+
   // ---------- setup analysis ----------
   // Candles: [{t,o,h,l,c}] ascending. The newest bar is still forming, so ATR and swings use closed bars only.
   function atr(c, n) {
@@ -329,6 +354,6 @@
     return res;
   }
 
-  const api = { fundingCount, fundingPerCoin, netTrade, targetForNet, ncdf, reach, twoBarrier, runChance, longestRun, runDrop, riskForDrop, exitPlans, similarTrades, MIN_SAMPLE, atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
+  const api = { fundingCount, fundingPerCoin, netTrade, targetForNet, ncdf, reach, twoBarrier, runChance, longestRun, runDrop, riskForDrop, exitPlans, similarTrades, MIN_SAMPLE, liquidityAt, withLiquidity, liquidityRecord, atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.PC = api;
 })(typeof window !== 'undefined' ? window : this);

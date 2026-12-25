@@ -28,7 +28,10 @@ function fixtures(mode) {
       { id: 1, symbol: 'BTCUSDT', riskLimitValue: '2000000', maintenanceMargin: '0.005', initialMargin: '0.01', isLowestRisk: 1, maxLeverage: '100.00', mmDeduction: '0' },
       { id: 2, symbol: 'BTCUSDT', riskLimitValue: '2600000', maintenanceMargin: '0.0056', initialMargin: '0.0122', isLowestRisk: 0, maxLeverage: '82.00', mmDeduction: '1200' }] }
   };
+  const sat = Math.floor(now / 864e5) - (Math.floor(now / 864e5) + 5) % 7, day = n => new Date(n * 864e5).toISOString().slice(0, 10);
+  const weeks = miss => ({ source: 'FRED', updated: new Date(now).toISOString(), weeks: Array.from({ length: 40 }, (_, i) => { const w = sat - 3 - 7 * (39 - i + miss); return [day(w), 6700000 + i * 10000, 850000, 2, day(w + 1)]; }) });
   return url => {
+    if (url.endsWith('liquidity.json')) { if (mode === 'snapshot') { if (/^http/.test(url)) throw new Error('csp'); return weeks(1); } if (mode === 'nobybit') return weeks(2); return weeks(/^http/.test(url) ? 0 : 1); }
     if (url.endsWith('snapshot.json')) { if (mode !== 'snapshot') throw new Error('no'); return JSON.parse(fs.readFileSync(path.join(dir, 'snapshot.json'), 'utf8')); }
     if (mode === 'snapshot') throw new Error('csp');
     if (url.includes('bybit') || url.includes('bytick')) {
@@ -147,6 +150,28 @@ async function run(mode) {
   $('toJournal').click(); ok(+$('jTarget').value > 0, 'logging a setup saves its target');
   ok(!$('jForm').hidden, 'log form opens'); $('jCancel').click(); ok($('jForm').hidden, 'and cancels');
   { const n = d.querySelectorAll('#jList .trade').length, del = d.querySelector('#jList [data-d]'); del.click(); ok(d.querySelectorAll('#jList .trade').length === n, 'delete asks for a second tap'); del.click(); ok(d.querySelectorAll('#jList .trade').length === n - 1, 'and then deletes'); }
+  // US liquidity
+  { const J = () => w.__pc.J();
+    if (nvda) { ok($('d-liq').hidden, 'stock perps show no liquidity line'); w.__pc.setSym('BTC'); await new Promise(r => setTimeout(r, 300)); type('entry', 50000); type('stop', 49000); }
+    d.querySelector('[data-v=long]').click(); if (!nvda) { type('entry', e0); type('stop', s0); } const side = () => txt('liqTitle');
+    if (mode === 'live') { ok(/is rising, with your long/.test(side()) && /Up \$80bn in 8 weeks\. Fed figures for/.test(txt('liqSum')), 'the newer of the two copies is used: ' + side() + ' | ' + txt('liqSum')); d.querySelector('[data-v=short]').click(); ok(/against your short/.test(side()), 'and it follows the side'); d.querySelector('[data-v=long]').click(); }
+    if (mode === 'snapshot') ok(/was last rising/.test(side()) && /Newer ones are due/.test(txt('liqSum')), 'one week late is said plainly: ' + side() + ' | ' + txt('liqSum'));
+    if (mode === 'nobybit') { ok(/out of date/.test(side()) && !/rising|falling/.test(side() + txt('liqSum')), 'out-of-date figures give no direction: ' + side() + ' | ' + txt('liqSum')); ok(J().every(t => !t.liq), 'and are not saved with a trade'); }
+    ok(/not a proven edge/.test(txt('liqBody')) && $('liqBody').querySelectorAll('.how li').length >= 5, 'the caveat and the workings open from it');
+    ok(![...d.querySelectorAll('#checks .ct')].some(x => /liquidity/i.test(x.textContent)), 'it is not a check');
+    if (mode !== 'nobybit') {
+      const n = J().length; $('toJournal').click(); ok(/Saved with it: US liquidity rising on \w+ \d+, with this trade/.test(txt('jLiq')), 'the form says what is saved: ' + txt('jLiq')); $('jSave').click(); const t = J()[n]; ok(t.liq.dir === 'up' && t.liq.chg === 80 && /^\d{4}-/.test(t.liq.asOf), 'a trade keeps the reading and its date: ' + JSON.stringify(t.liq)); ok(/US liquidity rising on \w+ \d+, with this trade/.test(txt('jList')), 'and shows it');
+      t.liq.chg = 12.3; d.querySelector(`#jList [data-e="${t.id}"]`).click(); type('jExit', '51000'); $('jSave').click(); ok(J()[n].exit === 51000 && J()[n].liq.chg === 12.3, 'closing a trade later keeps the reading it was logged with');
+      ok(/closed with it, \d+ against it\. Each side needs 20/.test(txt('jLiqBox')), 'too few trades: only a count');
+      let csv = ''; Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async s => { csv = s; } }, configurable: true }); $('jCopy').click(); await new Promise(r => setTimeout(r, 20)); const last = csv.trim().split('\n').pop();
+      ok(/liquidity,liquidity_change_bn,liquidity_date/.test(csv) && /,rising,12\.3,\d{4}-\d\d-\d\d$/.test(last), 'CSV carries it');
+      const imp = async text => { Object.defineProperty($('jImport'), 'files', { value: [{ text: async () => text }], configurable: true }); $('jImport').dispatchEvent(new w.Event('change')); await new Promise(r => setTimeout(r, 20)); };
+      const all = J().length; J().splice(0, all); await imp(csv); ok(J().length === all && J()[all - 1].liq.chg === 12.3 && J()[all - 1].liq.dir === 'up', 'and brings it back');
+      J().splice(0); await imp('date,symbol,side,entry,stop,exit,qty,fees,r,pnl,tags,reason,target,r_after_costs\n2026-12-01T10:00,BTCUSDT,long,100,99,102,1,0,2,2,old,"kept",103,2'); ok(J().length === 1 && !J()[0].liq && J()[0].why === 'kept' && !/US liquidity/.test(txt('jList')) && txt('jLiqBox') === '', 'an older export and trades without a reading still work');
+      d.querySelector('#jList [data-e]').click(); ok(/No liquidity reading/.test(txt('jLiq')), 'an old trade is not given one afterwards'); $('jCancel').click();
+      const mkL = (dir, k) => Array.from({ length: 22 }, (_, i) => ({ id: dir + i, date: '2026-12-01T10:00', sym: 'BTCUSDT', side: 'long', entry: 100, stop: 99, exit: i % 3 ? 99 : 100 + k, qty: 1, fees: 0, tags: [], why: '', liq: { dir, chg: 1, asOf: '2026-11-25' } })); J().push(...mkL('up', 4), ...mkL('down', 1)); d.querySelector('nav [data-t=jour]').click();
+      ok(/Withit2236%/.test(txt('jLiqBox').replace(/ /g, '')) && /better on average/.test(txt('jLiqBox')) && /luck/.test(txt('jLiqBox')), 'with 20 each side the comparison appears: ' + txt('jLiqBox').slice(0, 150));
+    } type('risk', '16'); }
   type('stop', ''); ok(/Add a stop/.test(txt('asTitle')) && $('asBody').hidden, 'no stop: prompt only');
   ok(!/NaN|undefined|Infinity|null/.test(d.body.textContent), 'no broken numbers on the page'); ok(!errs.length, 'no script errors ' + errs.join());
   out.tests = T;
