@@ -236,9 +236,10 @@ svg.chartc{height:320px}.jstats{grid-template-columns:repeat(4,1fr)}
           <label>Account (USDT)<input id="account" inputmode="decimal" value="2000"></label>
           <label>Leverage (x)<input id="lev" inputmode="decimal" value="25"></label>
           <div class="seg wide" role="group" aria-label="Margin mode" id="modeSeg"><button data-v="isolated" aria-pressed="true" type="button">Isolated</button><button data-v="cross" aria-pressed="false" type="button">Cross</button></div>
-          <label>Hold (hours)<input id="hold" inputmode="decimal" value="24"></label>
+          <label>Hold (hours)<input id="hold" inputmode="decimal"></label>
           <label>Minimum payoff (to 1)<input id="minRr" inputmode="decimal" value="3"></label>
           <p class="note wide" id="minNote"></p>
+          <p class="note wide">Leave Hold blank to follow the chart: 12h on 15m, 36h on 1h, 96h on 4h. That is about how long winning 3 to 1 trades took in the backtest.</p>
           <label>Taker fee (%)<input id="fee" inputmode="decimal" value="0.055"></label>
           <label>Maintenance margin (%)<input id="mmrOv" inputmode="decimal" placeholder="Auto"></label>
           <label class="wide">Maintenance deduction (USDT)<input id="dedOv" inputmode="decimal" placeholder="Auto"></label>

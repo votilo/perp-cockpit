@@ -84,6 +84,12 @@ const lv = PC.levels({ price: 100, tfName: '1h', c1: zig.map(x => ({ ...x, h: x.
 is(lv.some(l => l.label === 'Prior day high' && l.px === 108), 'prior day high level');
 const an = PC.analyse({ side: 'long', entry: 100, stop: 96, target: 115, atrV: 2, lv, tfName: '1h', fmt, when });
 near(an.stopZones.find(z => z.label === '1.5 ATR').px, 97, 1e-9, '1.5 ATR stop zone');
+{ // stop suggestions after the backtest: 2 ATR leads on 15m and 1h, level stops need 1 ATR of room
+  const L = [97.5, 96, 94, 90].map((px, i) => ({ px, kind: 'swing', label: 'L' + i, why: { rule: 'x' } })), z = tf => PC.analyse({ side: 'long', entry: 100, stop: 96, atrV: 4, lv: L, tfName: tf, fmt, when }).stopZones;
+  is(z('15m')[0].label === '2 ATR' && z('1h')[0].label === '2 ATR' && z('4h')[0].label !== '2 ATR', '2 ATR is first on 15m and 1h, by distance on 4h');
+  is(z('1h').filter(x => x.level).map(x => x.level.label).join() === 'L1,L2', 'a level stop closer than 1 ATR is skipped for the next ones');
+  const s = PC.analyse({ side: 'short', entry: 100, stop: 104, atrV: 4, lv: L.map(l => ({ ...l, px: 200 - l.px })), tfName: '1h', fmt, when }).stopZones; is(s.filter(x => x.level).map(x => x.level.label).join() === 'L1,L2' && s[0].label === '2 ATR', 'the same for a short');
+}
 is(an.stopZones.some(z => /prior day low/.test(z.label) && Math.abs(z.px - 91.5) < 1e-9), 'stop below prior day low with 0.25 ATR buffer');
 const pdh = an.targetZones.find(z => z.label === 'Prior day high'); near(pdh.r, 2, 1e-9, 'prior day high is 2R');
 is(an.inWay.some(l => l.label === 'Prior day high'), 'prior day high is in the way of a 115 target');

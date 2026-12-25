@@ -300,15 +300,16 @@
     };
     for (const m of [1, 1.5, 2]) {
       const px = E - dir * m * atrV;
-      stopZ({ px, label: `${m} ATR`, why: [`${tf} ATR(14) = ${o.fmt(atrV)}`, `entry ${o.fmt(E)} ${dir > 0 ? '−' : '+'} ${m} × ${o.fmt(atrV)} = ${o.fmt(px)}`, `Rule: a stop ${m} average ${tf} ranges away is outside one candle of ordinary movement.`] });
+      stopZ({ px, label: `${m} ATR`, why: [`${tf} ATR(14) = ${o.fmt(atrV)}`, `entry ${o.fmt(E)} ${dir > 0 ? '−' : '+'} ${m} × ${o.fmt(atrV)} = ${o.fmt(px)}`, `Rule: a stop ${m} average ${tf} range${m === 1 ? '' : 's'} away is outside one candle of ordinary movement.`], lead: m === 2 && (tf === '15m' || tf === '1h') });
     }
     const buf = 0.25 * atrV;
     const behind = lv.filter(l => l.kind !== 'round' && (dir > 0 ? l.px < E : l.px > E)).sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
-    for (const l of behind.slice(0, 2)) {
-      const px = l.px - dir * buf;
-      stopZ({ px, label: `${dir > 0 ? 'Below' : 'Above'} ${l.label.toLowerCase()}`, level: l, why: [`${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`, `buffer 0.25 × ${tf} ATR = ${o.fmt(buf)}, so ${o.fmt(l.px)} ${dir > 0 ? '−' : '+'} ${o.fmt(buf)} = ${o.fmt(px)}`, 'Rule: a stop just past a level the market has already turned at, plus a small buffer so a wick to the level itself does not fill it.'] });
+    // the two nearest levels whose stop is at least 1 ATR away: closer ones mostly pay fees
+    const roomy = behind.map(l => ({ l, px: l.px - dir * buf })).filter(x => dir * (E - x.px) >= 0.995 * atrV);
+    for (const { l, px } of roomy.slice(0, 2)) {
+      stopZ({ px, label: `${dir > 0 ? 'Below' : 'Above'} ${l.label.toLowerCase()}`, level: l, why: [`${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`, `buffer 0.25 × ${tf} ATR = ${o.fmt(buf)}, so ${o.fmt(l.px)} ${dir > 0 ? '−' : '+'} ${o.fmt(buf)} = ${o.fmt(px)}`, 'Rule: just past the level, plus a small buffer, and at least 1 ATR from entry. The level is a landmark, not protection: on past BTC and ETH prices, stops past a level did no better than stops at the same distance with no level behind them.'] });
     }
-    res.stopZones.sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
+    res.stopZones.sort((a, b) => (b.lead ? 1 : 0) - (a.lead ? 1 : 0) || (dir > 0 ? b.px - a.px : a.px - b.px));   // 2 ATR first on 15m and 1h
     // targets: every level ahead, priced after costs and set against the expected range
     const ok = S > 0 && dir * (E - S) > 0, risk = ok ? Math.abs(E - S) : null;
     const ahead = lv.filter(l => dir > 0 ? l.px > E : l.px < E).sort((a, b) => dir > 0 ? a.px - b.px : b.px - a.px);

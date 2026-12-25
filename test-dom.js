@@ -120,7 +120,16 @@ async function run(mode) {
   { const m = txt('asScale').match(/stop hits−([\d.]+)/); ok(m && +m[1] > 98 && +m[1] < 104, 'loss shown is the risk typed plus any funding: ' + m?.[1]); }
   type('minRr', '1.5'); ok(/^Asymmetric/.test(txt('asTitle')), 'lowering the minimum changes the verdict'); type('minRr', '3');
   type('target', farT); ok(chk('Reward to risk after costs').st === 'pass', 'far enough target passes: ' + chk('Reward to risk after costs').cd); ok(chk('Levels on the way').st !== 'fail', 'levels on the way never fail a trade');
-  if (!nvda) { type('stop', '49463.8'); type('target', '51000'); if (mode === 'snapshot') ok(/tight stop/.test(txt('asTitle')), 'a payoff bought with a stop inside the noise is called out'); type('stop', s0); }
+  if (!nvda) { type('stop', '49463.8'); type('target', '51000'); if (mode === 'snapshot') { ok(/costs are heavy/.test(txt('asTitle')) && chk('Costs against your stop').st === 'fail', 'costs above 20% of the risk lead the verdict: ' + txt('asText')); type('fee', '0.01'); ok(/tight stop/.test(txt('asTitle')), 'a payoff bought with a stop inside the noise is called out'); type('fee', '0.055'); } type('stop', s0); }
+  // backtest changes
+  ok(chk('Nearest level')?.st === 'info' && chk('Levels on the way').st === 'info', 'levels are landmarks: they neither pass nor fail');
+  type('hold', ''); const seen = {};
+  for (const [v, name, h] of [['15', '15m', 12], ['60', '1h', 36], ['240', '4h', 96]]) { d.querySelector(`#tfSeg [data-v="${v}"]`).click(); const zs = [...d.querySelectorAll('#stopZones .use')].map(x => x.textContent); seen[v] = zs;
+    ok(txt('setLine').includes(`Hold ${h}h`) && $('hold').placeholder === `${h} (${name} chart)`, `blank hold follows the ${name} chart: ${h}h`); ok(zs.every(x => /Costs add \d+% to your risk/.test(x)), `every ${name} stop shows its cost`); }
+  ok([seen['15'], seen['60']].every(z => /2 ATR, suggested first/.test(z[0])) && !seen['240'].some(x => /suggested first/.test(x)), '2 ATR leads on 15m and 1h only');
+  type('lev', '100'); ok(/Use \d+x or less/.test(seen['240'].join()) || /Use \d+x or less/.test(txt('stopZones')), 'a stop past liquidation says what leverage fits'); type('lev', nvda ? '10' : '25');
+  type('hold', '30'); d.querySelector('#tfSeg [data-v="60"]').click(); ok(txt('setLine').includes('Hold 30h'), 'a hold you typed stays when the chart changes'); type('hold', '24');
+  type('minRr', '3'); ok(/preference, not an edge/.test(txt('minNote')) && /22%/.test(txt('minNote')), 'the minimum is called a preference, with what random entries won'); type('minRr', '4'); ok(!/Random/.test(txt('minNote')), 'no backtest figure where none was measured'); type('minRr', '3');
   type('target', near); const go = d.querySelector('#asAct [data-set=target]'); go.click(); ok(chk('Reward to risk after costs').st === 'pass', 'one tap moves the target to where it pays the minimum: ' + $('target').value);
   // level picker
   d.querySelector('.aux[data-pick=stop]').click(); ok(!$('picker').hidden && !$('stopZones').hidden && $('targetZones').hidden && $('picker').contains($('candles')), 'Levels opens suggested stops with the chart');
