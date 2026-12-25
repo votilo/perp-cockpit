@@ -4,7 +4,7 @@
 // One row a week: [Wednesday, Fed assets $m, Treasury account $m (week average), reverse repo $bn on Thursday, date of that reverse repo figure].
 // The file changes only when the figures do. Nothing is filled in or estimated.
 const fs = require('fs'), path = require('path');
-const OUT = path.join(__dirname, '..', 'liquidity.json'), DAY = 864e5, KEEP = 110;
+const OUT = path.join(__dirname, '..', 'liquidity.json'), DAY = 864e5, KEEP = 120;
 const iso = t => new Date(t).toISOString().slice(0, 10), ms = d => Date.parse(d + 'T00:00:00Z');
 
 function parse(csv, id) {
