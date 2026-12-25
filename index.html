@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Perp cockpit</title>
+<meta name="description" content="Read-only perpetual futures cockpit: position sizing and Bybit liquidation price, funding carry across venues, positioning, and a trade journal kept in your browser.">
+<meta name="theme-color" content="#06222e">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#dff1f7,#06222e);--ink:light-dark(#06222e,#dff1f7);--soft:light-dark(#4a6470,#9fbfcb);--line:light-dark(#b9d7e2,#1d4252);--panel:light-dark(#ffffff,#0b2d3b);--hot:#ff2e7e;--pos:light-dark(#0f7a5a,#4fd1a5);--neg:light-dark(#b0123f,#ff8fb3);--warn:light-dark(#8a5a00,#f5c24a)}
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,.big{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600}
+h1{font-size:24px;margin:0;line-height:1.1}
+h2{font-size:19px;margin:22px 0 8px}
+p{margin:0 0 8px}
+main{max-width:980px;margin:0 auto;padding:12px max(14px,env(safe-area-inset-left)) calc(84px + env(safe-area-inset-bottom))}
+header{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.sym{display:flex;gap:8px;align-items:center;flex:1 1 260px}
+.sym input{flex:1;font:600 18px "Space Grotesk",Inter,sans-serif;text-transform:uppercase;min-height:46px;padding:0 12px;border-radius:12px;border:1.5px solid var(--ink);background:var(--panel);color:var(--ink)}
+.quick{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0}
+.quick button,.pill{font:600 14px Inter,sans-serif;min-height:36px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+.quick button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.status{font-size:13px;color:var(--soft);margin:8px 0 0}
+.px{display:flex;gap:14px;flex-wrap:wrap;align-items:baseline;margin:10px 0 4px}
+.px .big{font-size:30px;line-height:1}
+.px small{color:var(--soft);font-size:13px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 0}
+.chip{font-size:12px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel)}
+.chip.down{opacity:.55}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--panel);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:5}
+nav button{flex:1;min-height:58px;border:0;background:none;color:var(--soft);font:600 14px Inter,sans-serif;cursor:pointer}
+nav button[aria-selected=true]{color:var(--ink);box-shadow:inset 0 3px 0 var(--hot)}
+@media(min-width:900px){nav{position:static;max-width:980px;margin:14px auto 0;border:1px solid var(--line);border-radius:14px;overflow:hidden}main{padding-bottom:40px}}
+.tab[hidden]{display:none}
+.card{background:var(--panel);border-radius:14px;padding:14px;margin-top:12px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}
+@media(min-width:700px){.grid.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.grid.g4{grid-template-columns:repeat(4,minmax(0,1fr))}}
+label{display:block;font-size:13px;color:var(--soft);font-weight:500}
+label input,label select,label textarea{display:block;width:100%;margin-top:4px;font:500 17px Inter,sans-serif;min-height:46px;padding:0 10px;border-radius:10px;border:1.5px solid var(--line);background:var(--bg);color:var(--ink);font-variant-numeric:tabular-nums}
+label textarea{min-height:64px;padding:8px 10px;font-size:15px}
+input:focus-visible,select:focus-visible,button:focus-visible,textarea:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+.seg{display:flex;border:1.5px solid var(--ink);border-radius:999px;overflow:hidden}
+.seg button{flex:1;font:600 15px Inter,sans-serif;min-height:42px;padding:0 10px;border:0;background:transparent;color:var(--ink);cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.seg.long button[aria-pressed=true][data-v=long]{background:var(--pos);color:#fff}
+.seg.long button[aria-pressed=true][data-v=short]{background:var(--neg);color:#fff}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.inline{display:flex;gap:6px;align-items:end}
+.inline label{flex:1}
+.mini{font:600 13px Inter,sans-serif;min-height:46px;padding:0 10px;border-radius:10px;border:1.5px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;white-space:nowrap}
+.kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media(min-width:700px){.kpis{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.kpi{border-top:2px solid var(--ink);padding-top:6px}
+.kpi .big{font-size:24px;line-height:1.15;font-variant-numeric:tabular-nums}
+.kpi small{display:block;font-size:12px;color:var(--soft)}
+.alert{border-radius:12px;padding:10px 12px;margin-top:12px;font-weight:600;font-size:15px}
+.alert.bad{background:color-mix(in srgb,var(--neg) 18%,transparent);color:var(--neg)}
+.alert.warn{background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+.alert.good{background:color-mix(in srgb,var(--pos) 14%,transparent);color:var(--pos)}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{padding:8px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{font-size:12px;color:var(--soft);font-weight:600}
+th:first-child,td:first-child{text-align:left}
+tr.me td{font-weight:600;background:color-mix(in srgb,var(--hot) 10%,transparent)}
+.pos{color:var(--pos)}.neg{color:var(--neg)}.soft{color:var(--soft)}
+.note{font-size:13px;color:var(--soft)}
+.ladder{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+.ladder div{border:1px solid var(--line);border-radius:10px;padding:8px}
+.ladder b{display:block;font-size:17px;font-variant-numeric:tabular-nums}
+.bar{position:relative;height:44px;margin:14px 0 6px}
+.bar .track{position:absolute;left:0;right:0;top:20px;height:4px;background:var(--line);border-radius:2px}
+.bar .m{position:absolute;top:8px;transform:translateX(-50%);font-size:11px;text-align:center;white-space:nowrap}
+.bar .m i{display:block;width:3px;height:16px;margin:0 auto 2px;border-radius:2px}
+.vcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px}
+.vcard{background:var(--panel);border-radius:14px;padding:12px 14px}
+.vcard h3{margin:0 0 6px;font:600 16px "Space Grotesk",Inter,sans-serif;display:flex;justify-content:space-between}
+.vcard dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0;font-size:14px}
+.vcard dt{color:var(--soft)}.vcard dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+svg.spark{width:100%;height:46px;display:block;margin-top:8px}
+.btn{font:600 15px Inter,sans-serif;min-height:46px;padding:0 16px;border-radius:999px;border:1.5px solid var(--ink);background:transparent;color:var(--ink);cursor:pointer}
+.btn.primary{background:var(--ink);color:var(--bg)}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.trade{border-bottom:1px solid var(--line);padding:10px 0;display:grid;grid-template-columns:1fr auto;gap:2px 10px;font-size:14px}
+.trade .t1{font-weight:600}
+.trade .acts{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.trade .acts button{font:600 13px Inter,sans-serif;min-height:34px;padding:0 10px;border-radius:999px;border:1px solid var(--line);background:none;color:var(--ink);cursor:pointer}
+.trade .why{grid-column:1/-1;color:var(--soft);font-size:13px;white-space:pre-wrap}
+footer{margin-top:26px;font-size:12px;color:var(--soft)}
+details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;align-items:center}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Perp cockpit</h1>
+    <button class="pill" id="refresh" type="button">Refresh</button>
+  </header>
+  <div class="sym" style="margin-top:10px">
+    <input id="symIn" list="symList" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Bybit symbol" value="BTCUSDT">
+    <datalist id="symList"></datalist>
+  </div>
+  <div class="quick" id="quick"></div>
+  <div class="px" id="px"></div>
+  <p class="status" id="status">Reading Bybit…</p>
+  <div class="chips" id="chips"></div>
+
+  <!-- RISK -->
+  <section class="tab" id="t-risk">
+    <div class="card">
+      <div class="row2">
+        <div class="seg long" role="group" aria-label="Side"><button data-v="long" aria-pressed="true" type="button">Long</button><button data-v="short" aria-pressed="false" type="button">Short</button></div>
+        <div class="seg" role="group" aria-label="Margin mode" id="modeSeg"><button data-v="isolated" aria-pressed="true" type="button">Isolated</button><button data-v="cross" aria-pressed="false" type="button">Cross</button></div>
+      </div>
+      <div class="grid" style="margin-top:12px">
+        <div class="inline"><label>Entry<input id="entry" inputmode="decimal"></label><button class="mini" id="useMark" type="button">Mark</button></div>
+        <label>Stop<input id="stop" inputmode="decimal"></label>
+        <div class="inline"><label id="riskLbl">Risk (USDT)<input id="risk" inputmode="decimal" value="100"></label><button class="mini" id="riskUnit" type="button">USDT</button></div>
+        <label>Account (USDT)<input id="account" inputmode="decimal" value="2000"></label>
+        <label>Leverage (x)<input id="lev" inputmode="decimal" value="25"></label>
+        <label>Taker fee (%)<input id="fee" inputmode="decimal" value="0.055"></label>
+      </div>
+      <details style="margin-top:10px"><summary>Maintenance margin</summary>
+        <p class="note" id="mmrNote">Using Bybit's risk-limit tier for your position size.</p>
+        <div class="grid"><label>Override MMR (%)<input id="mmrOv" inputmode="decimal" placeholder="auto"></label><label>Override deduction (USDT)<input id="dedOv" inputmode="decimal" placeholder="auto"></label></div>
+      </details>
+    </div>
+    <div id="planErr"></div>
+    <div class="card" id="planOut" hidden>
+      <div class="kpis" id="planKpis"></div>
+      <div id="planAlerts"></div>
+      <div class="bar" id="planBar" aria-hidden="true"></div>
+      <h2 style="margin-top:14px">Take-profit levels</h2>
+      <div class="ladder" id="tpLadder"></div>
+      <p class="note" id="planFoot" style="margin-top:10px"></p>
+      <div class="btns"><button class="btn primary" id="toJournal" type="button">Log this setup</button></div>
+    </div>
+  </section>
+
+  <!-- CARRY -->
+  <section class="tab" id="t-carry" hidden>
+    <div class="card">
+      <p id="carryHead" class="big" style="font-size:20px;margin:0 0 4px"></p>
+      <p class="note" id="carrySub"></p>
+      <div class="scroll"><table id="carryTable"></table></div>
+      <p class="note" style="margin-top:10px">Positive funding means longs pay shorts. Costs assume today's rate holds for the whole period and use your notional from the Risk tab; real rates reset every interval.</p>
+    </div>
+  </section>
+
+  <!-- POSITIONING -->
+  <section class="tab" id="t-pos" hidden>
+    <p id="posHead" class="card" style="font-weight:600"></p>
+    <div class="vcards" id="posCards"></div>
+    <p class="note" style="margin-top:10px">Premium is the perp's mark price against the venue's index. Funding average covers the last 7 days of settled payments. Long/short ratio is the share of accounts net long against net short.</p>
+  </section>
+
+  <!-- JOURNAL -->
+  <section class="tab" id="t-jour" hidden>
+    <div class="kpis card" id="jStats"></div>
+    <svg class="spark card" id="jCurve" style="height:120px;padding:8px" role="img" aria-label="Cumulative P&amp;L"></svg>
+    <div class="card">
+      <h2 style="margin-top:0" id="jFormTitle">Log a trade</h2>
+      <div class="grid g3">
+        <label>Date<input id="jDate" type="datetime-local"></label>
+        <label>Symbol<input id="jSym" autocapitalize="characters"></label>
+        <label>Side<select id="jSide"><option value="long">Long</option><option value="short">Short</option></select></label>
+        <label>Entry<input id="jEntry" inputmode="decimal"></label>
+        <label>Stop<input id="jStop" inputmode="decimal"></label>
+        <label>Exit (blank if open)<input id="jExit" inputmode="decimal"></label>
+        <label>Size (coins)<input id="jQty" inputmode="decimal"></label>
+        <label>Fees + funding paid (USDT)<input id="jFees" inputmode="decimal" placeholder="0"></label>
+        <label>Tags (comma separated)<input id="jTags" placeholder="breakout, CPI"></label>
+      </div>
+      <label style="margin-top:10px">Reason<textarea id="jWhy" placeholder="Why this trade, and what would prove it wrong"></textarea></label>
+      <div class="btns"><button class="btn primary" id="jSave" type="button">Save trade</button><button class="btn" id="jCancel" type="button" hidden>Cancel edit</button></div>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0">Trades</h2>
+      <div id="jList"></div>
+      <div id="jTagBox"></div>
+      <div class="btns"><button class="btn" id="jExport" type="button">Export CSV</button><label class="btn" style="display:inline-flex;align-items:center;color:var(--ink);font-size:15px">Import CSV<input id="jImport" type="file" accept=".csv,text/csv" hidden></label></div>
+      <p class="note" style="margin-top:8px">Trades are saved only in this browser on this device. Export a CSV now and then as a backup, or to move them to another device.</p>
+    </div>
+  </section>
+
+  <footer>Public market data from Bybit, with OKX, Bitget, Deribit and Binance alongside. Read only: no keys, no orders. Liquidation prices are estimates from Bybit's published formula; your position tab on Bybit is the final word. For information only, not investment advice.</footer>
+</main>
+<nav role="tablist">
+  <button role="tab" data-t="risk" aria-selected="true" type="button">Risk</button>
+  <button role="tab" data-t="carry" aria-selected="false" type="button">Carry</button>
+  <button role="tab" data-t="pos" aria-selected="false" type="button">Positioning</button>
+  <button role="tab" data-t="jour" aria-selected="false" type="button">Journal</button>
+</nav>
+<script src="calc.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
