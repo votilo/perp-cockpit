@@ -5,6 +5,12 @@ const fs = require('fs');
 const dir = __dirname;
 const now = Date.now(), H = 36e5;
 
+function series(n, ms, start) {   // deterministic wavy random walk, newest first like the APIs
+  const out = []; let p = start, s = 7;
+  for (let k = n - 1; k >= 0; k--) { s = (s * 9301 + 49297) % 233280; const r = s / 233280 - 0.5; const o = p; p = p * (1 + r * 0.01 + Math.sin(k / 6) * 0.002); const h = Math.max(o, p) * 1.002, l = Math.min(o, p) * 0.998; out.push([String(now - k * ms - (now % ms)), String(o), String(h), String(l), String(p), '1', '1']); }
+  return out.reverse();
+}
+const MS = { '15': 9e5, '60': 36e5, '240': 144e5, D: 864e5, W: 6048e5 }, OKXB = { '15m': '15', '1H': '60', '4H': '240', '1Dutc': 'D', '1Wutc': 'W' };
 function fixtures(mode) {
   const by = {
     'instruments-info': { list: [
@@ -23,14 +29,18 @@ function fixtures(mode) {
       { id: 2, symbol: 'BTCUSDT', riskLimitValue: '2600000', maintenanceMargin: '0.0056', initialMargin: '0.0122', isLowestRisk: 0, maxLeverage: '82.00', mmDeduction: '1200' }] }
   };
   return url => {
+    if (url.endsWith('snapshot.json')) { if (mode !== 'snapshot') throw new Error('no'); return JSON.parse(fs.readFileSync(path.join(dir, 'snapshot.json'), 'utf8')); }
+    if (mode === 'snapshot') throw new Error('csp');
     if (url.includes('bybit') || url.includes('bytick')) {
       if (mode === 'nobybit') throw new Error('blocked');
+      if (url.includes('/kline')) { const iv = url.match(/interval=(\w+)/)[1]; return { retCode: 0, result: { list: series(iv === 'W' ? 20 : iv === 'D' ? 60 : 200, MS[iv], url.includes('NVDA') ? 182 : 49300) } }; }
       const k = Object.keys(by).find(k => url.includes('/market/' + k));
       const sym = (url.match(/symbol=([A-Z0-9]+)/) || [])[1];
       const r = typeof by[k] === 'function' ? by[k](sym) : by[k];
       return { retCode: 0, retMsg: 'OK', result: r };
     }
     if (url.includes('okx.com')) {
+      if (url.includes('market/candles')) { const b = url.match(/bar=(\w+)/)[1]; return { code: '0', data: series(b === '1Wutc' ? 20 : b === '1Dutc' ? 60 : 200, MS[OKXB[b]], 49300) }; }
       if (url.includes('public/funding-rate?')) return { code: '0', data: [{ instId: 'BTC-USDT-SWAP', fundingRate: '0.000021', fundingTime: String(now + 3 * H), nextFundingTime: String(now + 11 * H) }] };
       if (url.includes('mark-price')) return { code: '0', data: [{ markPx: '49340.1' }] };
       if (url.includes('index-tickers')) return { code: '0', data: [{ idxPx: '49335.0', ts: String(now) }] };
@@ -69,7 +79,7 @@ async function run(mode) {
   const type = (id, v) => { $(id).value = v; $(id).dispatchEvent(new w.Event('input')); };
   out.status = $('status').textContent; out.chips = $('chips').textContent;
   out.entry = $('entry').value;
-  type('entry', '50000'); type('stop', '49000'); type('risk', '100'); type('account', '2000');
+  if (mode !== 'snapshot') { type('entry', '50000'); type('stop', '49000'); } type('risk', '100'); type('account', '2000');
   out.lev = $('lev').value;
   out.kpis = [...d.querySelectorAll('#planKpis .kpi')].map(k => k.textContent.replace(/\s+/g, ' ').trim());
   out.alerts = $('planAlerts').textContent.trim(); out.mmrNote = $('mmrNote').textContent;
@@ -85,16 +95,26 @@ async function run(mode) {
   out.jStats = $('jStats').textContent.replace(/\s+/g, ' ').trim(); out.jList = $('jList').textContent.replace(/\s+/g, ' ').trim().slice(0, 140);
   out.tagTable = $('jTagBox').textContent.replace(/\s+/g, ' ').trim();
   out.stored = w.localStorage.getItem('pc-journal-v1').length > 10;
-  if (mode !== 'nobybit') { // switch to a stock perp
+  if (mode === 'live') { // switch to a stock perp
     w.__pc.setSym('NVDA'); await new Promise(r => setTimeout(r, 300));
     out.stock = { sym: $('symIn').value, lev: $('lev').value, px: $('px').textContent.replace(/\s+/g, ' '), chips: $('chips').textContent, entry: $('entry').value };
   }
+  if (mode === 'live') { type('stop', '180.6'); type('risk', '50'); }
+  if (mode === 'snapshot') { type('entry', '49700'); type('stop', '49100'); type('lev', '25'); }
+  out.anaSrc = $('anaSrc').textContent; out.atr = $('atrTable').textContent.replace(/\s+/g, ' ').trim();
+  out.stopZones = [...d.querySelectorAll('#stopZones .zone .zh')].map(z => z.textContent.replace(/\s+/g, ' ').trim());
+  out.targetZones = [...d.querySelectorAll('#targetZones .zone .zh')].map(z => z.textContent.replace(/\s+/g, ' ').trim()).slice(0, 3);
+  out.zoneWhy = d.querySelector('#stopZones details ol')?.textContent.replace(/\s+/g, ' ').trim();
+  out.checks = [...d.querySelectorAll('#checks .chk')].map(c => c.querySelector('.ic').textContent + ' ' + c.querySelector('.ct').textContent + ': ' + c.querySelector('.cd').textContent);
+  out.chkWhy = [...d.querySelectorAll('#checks details ol')].map(o => o.textContent.replace(/\s+/g, ' ').trim().slice(0, 160)).slice(0, 3);
+  out.vol = $('volLine').textContent; out.candleSvg = $('candles').innerHTML.length;
+  const useBtn = d.querySelector('#stopZones button.use'); if (useBtn) { useBtn.click(); out.stopAfterUse = $('stop').value; }
   out.errs = errs;
   w.close();
   return out;
 }
 
 (async () => {
-  for (const m of ['live', 'nobybit']) { console.log('=== mode', m); const o = await run(m); console.log(JSON.stringify({status:o.status, liq:o.kpis[3], bad:o.badAlert, stock:o.stock, errs:o.errs}, null, 1)); }
+  for (const m of (process.argv[2] ? process.argv[2].split(',') : ['live', 'nobybit'])) { console.log('=== mode', m); const o = await run(m); console.log(JSON.stringify(m === 'live' ? o : m === 'snapshot' ? {status:o.status, chips:o.chips, kpis:o.kpis, anaSrc:o.anaSrc, atr:o.atr, vol:o.vol, stopZones:o.stopZones, targetZones:o.targetZones, checks:o.checks, chkWhy:o.chkWhy, posHead:o.posHead, carry:o.carry, errs:o.errs} : {status:o.status, liq:o.kpis?.[3], anaSrc:o.anaSrc, checks:o.checks, errs:o.errs}, null, 1)); }
   process.exit(0);
 })();

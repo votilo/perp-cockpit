@@ -61,5 +61,27 @@ const js = PC.journalStats(tr);
 is(js.closed === 2 && js.open === 1, 'journal counts'); near(js.winRate, 50, 1e-9, 'win rate');
 near(js.avgR, 0.5, 1e-9, 'average R'); near(js.pnl, 29, 1e-9, 'total P&L'); near(js.profitFactor, 3.9, 1e-9, 'profit factor');
 
+
+// ---- setup analysis ----
+// ATR on a flat series with constant range 10 and no gaps = 10
+const flat = Array.from({ length: 30 }, (_, k) => ({ t: k, o: 100, h: 105, l: 95, c: 100 }));
+near(PC.atr(flat, 14), 10, 1e-9, 'ATR of constant 10-point range');
+// gap: true range uses previous close
+const gap = [{ t: 0, o: 100, h: 101, l: 99, c: 100 }, { t: 1, o: 110, h: 111, l: 109, c: 110 }];
+near(PC.atr(gap.concat(Array.from({ length: 14 }, (_, k) => ({ t: k + 2, o: 110, h: 111, l: 109, c: 110 }))), 14), ((11 + 13 * 2) / 14 * 13 + 2) / 14, 1e-9, 'ATR counts the gap from the prior close');
+const zig = [5, 6, 7, 10, 7, 6, 5, 4, 3, 1, 3, 4, 5].map((v, k) => ({ t: k, o: v, h: v + 0.5, l: v - 0.5, c: v }));
+const pv = PC.pivots(zig, 3);
+is(pv.highs.length === 1 && pv.highs[0].px === 10.5, 'finds the swing high'); is(pv.lows.length === 1 && pv.lows[0].px === 0.5, 'finds the swing low');
+near(PC.roundStep(49338), 1000, 1e-9, 'round step BTC'); near(PC.roundStep(1565), 100, 1e-9, 'round step ETH'); near(PC.roundStep(182.3), 10, 1e-9, 'round step stock');
+const rv = PC.realisedVol([{ c: 100 }, { c: 101 }, { c: 100 }, { c: 101 }], 365); is(rv > 0, 'realised vol positive');
+const fmt = x => x.toFixed(2), when = x => String(x);
+const lv = PC.levels({ price: 100, tfName: '1h', c1: zig.map(x => ({ ...x, h: x.h * 10, l: x.l * 10, c: x.c * 10 })), day: [{ t: 1, h: 108, l: 92 }], week: [{ t: 1, h: 120, l: 80 }], atrV: 2 });
+is(lv.some(l => l.label === 'Prior day high' && l.px === 108), 'prior day high level');
+const an = PC.analyse({ side: 'long', entry: 100, stop: 96, target: 115, atrV: 2, lv, tfName: '1h', fmt, when });
+near(an.stopZones.find(z => z.label === '1.5 ATR').px, 97, 1e-9, '1.5 ATR stop zone');
+is(an.stopZones.some(z => /prior day low/.test(z.label) && Math.abs(z.px - 91.5) < 1e-9), 'stop below prior day low with 0.25 ATR buffer');
+const pdh = an.targetZones.find(z => z.label === 'Prior day high'); near(pdh.r, 2, 1e-9, 'prior day high is 2R');
+is(an.inWay.some(l => l.label === 'Prior day high'), 'prior day high is in the way of a 115 target');
+
 console.log(fails ? `\n${fails} FAILED` : '\nAll maths checks passed');
 process.exit(fails ? 1 : 0);

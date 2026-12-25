@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Perp cockpit</title>
+<meta name="claude:search" content="A read-only cockpit for planning crypto and stock perpetual futures trades. It sizes a position from entry, stop and risk, estimates the Bybit liquidation price, maps ATR stop zones and key levels from candles, runs a pre-trade checklist that shows how each result was worked out, and keeps a trade journal. Dark teal layout with a bottom tab bar; like a trading calculator and setup planner.">
 <meta name="description" content="Read-only perpetual futures cockpit: position sizing and Bybit liquidation price, funding carry across venues, positioning, and a trade journal kept in your browser.">
 <meta name="theme-color" content="#06222e">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -90,6 +91,23 @@ svg.spark{width:100%;height:46px;display:block;margin-top:8px}
 .trade .acts{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
 .trade .acts button{font:600 13px Inter,sans-serif;min-height:34px;padding:0 10px;border-radius:999px;border:1px solid var(--line);background:none;color:var(--ink);cursor:pointer}
 .trade .why{grid-column:1/-1;color:var(--soft);font-size:13px;white-space:pre-wrap}
+svg.chartc{display:block;width:100%;height:260px;margin-top:8px}
+svg.chartc text{font:11px Inter,sans-serif;fill:var(--soft)}
+.legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:4px}
+.legend i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:5px}
+.zone{border-bottom:1px solid var(--line);padding:8px 0}
+.zone .zh{display:flex;gap:10px;align-items:center;justify-content:space-between}
+.zone .zh b{font-variant-numeric:tabular-nums}
+.zone .zh small{color:var(--soft)}
+.zone button.use{font:600 13px Inter,sans-serif;min-height:36px;padding:0 14px;border-radius:999px;border:1.5px solid var(--ink);background:none;color:var(--ink);cursor:pointer;flex:none}
+.zone details summary{font-weight:500;font-size:13px;color:var(--soft);min-height:30px}
+.zone ol,.chk ol{margin:4px 0 4px 18px;padding:0;font-size:13px;color:var(--soft)}
+.chk{display:grid;grid-template-columns:28px 1fr;gap:2px 8px;border-bottom:1px solid var(--line);padding:9px 0}
+.chk .ic{font-weight:700;font-size:16px;text-align:center;line-height:1.4}
+.chk .ic.pass{color:var(--pos)}.chk .ic.warn{color:var(--warn)}.chk .ic.fail{color:var(--neg)}.chk .ic.info{color:var(--soft)}
+.chk .ct{font-weight:600}.chk .cd{font-size:14px}
+.chk details{grid-column:2}
+.chk details summary{font-size:13px;color:var(--soft);font-weight:500;min-height:30px}
 footer{margin-top:26px;font-size:12px;color:var(--soft)}
 details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;align-items:center}
 </style>
@@ -123,11 +141,36 @@ details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;alig
         <label>Account (USDT)<input id="account" inputmode="decimal" value="2000"></label>
         <label>Leverage (x)<input id="lev" inputmode="decimal" value="25"></label>
         <label>Taker fee (%)<input id="fee" inputmode="decimal" value="0.055"></label>
+        <label>Target (optional)<input id="target" inputmode="decimal" placeholder="2R if blank"></label>
+        <label>Expected hold (hours)<input id="hold" inputmode="decimal" value="24"></label>
       </div>
       <details style="margin-top:10px"><summary>Maintenance margin</summary>
         <p class="note" id="mmrNote">Using Bybit's risk-limit tier for your position size.</p>
         <div class="grid"><label>Override MMR (%)<input id="mmrOv" inputmode="decimal" placeholder="auto"></label><label>Override deduction (USDT)<input id="dedOv" inputmode="decimal" placeholder="auto"></label></div>
       </details>
+    </div>
+    <div class="card" id="anaCard">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <h2 style="margin:0">Setup analysis</h2>
+        <div class="seg" role="group" aria-label="Timeframe" id="tfSeg"><button data-v="15" aria-pressed="false" type="button">15m</button><button data-v="60" aria-pressed="true" type="button">1h</button><button data-v="240" aria-pressed="false" type="button">4h</button></div>
+      </div>
+      <p class="note" id="anaSrc" style="margin-top:6px">Reading candles…</p>
+      <svg id="candles" class="chartc" role="img" aria-label="Candles with your entry, stop, target and key levels"></svg>
+      <div class="legend note" id="candLeg"></div>
+      <div class="scroll"><table id="atrTable"></table></div>
+      <p class="note" id="volLine"></p>
+      <h2>Stop zones</h2>
+      <p class="note">Tap Use to put a level into your stop. Open a line to see how it was worked out.</p>
+      <div id="stopZones"></div>
+      <h2>Target zones</h2>
+      <p class="note">Levels ahead of your entry where price has turned before, measured in R from your stop.</p>
+      <div id="targetZones"></div>
+    </div>
+    <div class="card" id="chkCard">
+      <h2 style="margin-top:0">Pre-trade checklist</h2>
+      <p class="note" id="chkSum"></p>
+      <div id="checks"></div>
+      <p class="note" style="margin-top:8px">These checks describe the setup you entered. They are not a signal to trade; you make the call.</p>
     </div>
     <div id="planErr"></div>
     <div class="card" id="planOut" hidden>
@@ -190,7 +233,7 @@ details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;alig
   <footer>Public market data from Bybit, with OKX, Bitget, Deribit and Binance alongside. Read only: no keys, no orders. Liquidation prices are estimates from Bybit's published formula; your position tab on Bybit is the final word. For information only, not investment advice.</footer>
 </main>
 <nav role="tablist">
-  <button role="tab" data-t="risk" aria-selected="true" type="button">Risk</button>
+  <button role="tab" data-t="risk" aria-selected="true" type="button">Plan</button>
   <button role="tab" data-t="carry" aria-selected="false" type="button">Carry</button>
   <button role="tab" data-t="pos" aria-selected="false" type="button">Positioning</button>
   <button role="tab" data-t="jour" aria-selected="false" type="button">Journal</button>

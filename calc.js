@@ -118,6 +118,98 @@
     };
   }
 
-  const api = { normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
+
+  // ---------- setup analysis ----------
+  // Candles: [{t,o,h,l,c}] ascending. The newest bar is still forming, so ATR and swings use closed bars only.
+  function atr(c, n) {
+    n = n || 14;
+    if (!c || c.length < n + 1) return null;
+    const tr = [];
+    for (let k = 1; k < c.length; k++) tr.push(Math.max(c[k].h - c[k].l, Math.abs(c[k].h - c[k - 1].c), Math.abs(c[k].l - c[k - 1].c)));
+    let a = tr.slice(0, n).reduce((s, x) => s + x, 0) / n;           // Wilder: seed with a simple mean, then smooth
+    for (let k = n; k < tr.length; k++) a = (a * (n - 1) + tr[k]) / n;
+    return a;
+  }
+  function realisedVol(c, perYear) {
+    if (!c || c.length < 3) return null;
+    const r = []; for (let k = 1; k < c.length; k++) r.push(Math.log(c[k].c / c[k - 1].c));
+    const m = r.reduce((s, x) => s + x, 0) / r.length;
+    const v = r.reduce((s, x) => s + (x - m) ** 2, 0) / (r.length - 1);
+    return Math.sqrt(v * perYear) * 100;
+  }
+  // A swing high is a bar whose high is above the k bars on each side (a "fractal"); same for lows.
+  function pivots(c, k) {
+    k = k || 3; const highs = [], lows = [];
+    for (let i = k; i < c.length - k; i++) {
+      let hi = true, lo = true;
+      for (let j = i - k; j <= i + k; j++) { if (j === i) continue; if (c[j].h >= c[i].h) hi = false; if (c[j].l <= c[i].l) lo = false; }
+      if (hi) highs.push({ t: c[i].t, px: c[i].h });
+      if (lo) lows.push({ t: c[i].t, px: c[i].l });
+    }
+    return { highs, lows };
+  }
+  function roundStep(px) { return Math.pow(10, Math.floor(Math.log10(px)) - 1); }
+
+  /* levels({price, tfName, c1 (chosen tf closed), c4 (4h closed), day (closed daily), week (closed weekly), atrV})
+     -> [{px, kind, label, why}] */
+  function levels(o) {
+    const out = [];
+    const add = (px, kind, label, why) => { if (fin(px) && px > 0) out.push({ px, kind, label, why }); };
+    const tfp = (c, name, k, n) => {
+      const recent = c.slice(-n); const pv = pivots(recent, k);
+      for (const x of pv.highs) add(x.px, 'swing', `${name} swing high`, { rule: `High above the ${k} candles either side, within the last ${recent.length} closed ${name} candles`, at: x.t });
+      for (const x of pv.lows) add(x.px, 'swing', `${name} swing low`, { rule: `Low below the ${k} candles either side, within the last ${recent.length} closed ${name} candles`, at: x.t });
+    };
+    if (o.c1 && o.c1.length > 10) tfp(o.c1, o.tfName, 3, 120);
+    if (o.c4 && o.c4.length > 10 && o.tfName !== '4h') tfp(o.c4, '4h', 3, 120);
+    if (o.day && o.day.length) { const d = o.day[o.day.length - 1]; add(d.h, 'day', 'Prior day high', { rule: 'High of the last completed UTC day', at: d.t }); add(d.l, 'day', 'Prior day low', { rule: 'Low of the last completed UTC day', at: d.t }); }
+    if (o.week && o.week.length) { const w = o.week[o.week.length - 1]; add(w.h, 'week', 'Prior week high', { rule: 'High of the last completed week (Monday 00:00 UTC start)', at: w.t }); add(w.l, 'week', 'Prior week low', { rule: 'Low of the last completed week', at: w.t }); }
+    const st = roundStep(o.price), base = Math.floor(o.price / st) * st;
+    for (const m of [-1, 0, 1, 2]) add(base + m * st, 'round', 'Round number', { rule: `Nearest multiples of ${+st.toFixed(8)}, a step of one tenth of the price's order of magnitude` });
+    // drop near-duplicates: within 0.1 ATR keep the stronger kind
+    const rank = { week: 4, day: 3, swing: 2, round: 1 };
+    out.sort((a, b) => a.px - b.px);
+    const keep = [];
+    for (const l of out) {
+      const prev = keep[keep.length - 1];
+      if (prev && o.atrV && Math.abs(l.px - prev.px) < 0.1 * o.atrV) {
+        if (rank[l.kind] > rank[prev.kind] || (rank[l.kind] === rank[prev.kind] && l.kind === 'swing' && /4h/.test(l.label))) { l.near = prev.label; keep[keep.length - 1] = l; } else prev.near = l.label;
+      } else keep.push(l);
+    }
+    return keep;
+  }
+
+  /* analyse(...) -> {atrV, stopZones, targetZones, inWay, checks}. All prices in quote currency. */
+  function analyse(o) {
+    const { side, entry: E, stop: S, target: T, atrV, lv } = o;
+    const dir = side === 'long' ? 1 : -1;
+    const res = { stopZones: [], targetZones: [], inWay: [], checks: [] };
+    if (!(E > 0) || !fin(atrV)) return res;
+    const tf = o.tfName;
+    // stop zones
+    for (const m of [1, 1.5, 2]) {
+      const px = E - dir * m * atrV;
+      res.stopZones.push({ px, label: `${m} ATR`, why: [`${tf} ATR(14) = ${o.fmt(atrV)}`, `entry ${o.fmt(E)} ${dir > 0 ? '−' : '+'} ${m} × ${o.fmt(atrV)} = ${o.fmt(px)}`, `Rule: a stop ${m} average ${tf} ranges away is outside one candle of ordinary movement.`] });
+    }
+    const buf = 0.25 * atrV;
+    const behind = lv.filter(l => (l.kind === 'swing' || l.kind === 'day' || l.kind === 'week') && (dir > 0 ? l.px < E : l.px > E))
+      .sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
+    for (const l of behind.slice(0, 2)) {
+      const px = l.px - dir * buf;
+      res.stopZones.push({ px, label: `${dir > 0 ? 'Below' : 'Above'} ${l.label.toLowerCase()}`, level: l, why: [`${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`, `buffer 0.25 × ${tf} ATR = ${o.fmt(buf)}, so ${o.fmt(l.px)} ${dir > 0 ? '−' : '+'} ${o.fmt(buf)} = ${o.fmt(px)}`, 'Rule: a stop just past a level the market has already turned at, plus a small buffer so a wick to the level itself does not fill it.'] });
+    }
+    res.stopZones.sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
+    const risk = S > 0 ? Math.abs(E - S) : null;
+    // target zones: levels ahead of entry
+    const ahead = lv.filter(l => dir > 0 ? l.px > E : l.px < E).sort((a, b) => dir > 0 ? a.px - b.px : b.px - a.px).slice(0, 6);
+    for (const l of ahead) {
+      const r = risk ? Math.abs(l.px - E) / risk : null;
+      res.targetZones.push({ px: l.px, label: l.label, r, level: l, why: [`${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`, r != null ? `R = |${o.fmt(l.px)} − ${o.fmt(E)}| ÷ |${o.fmt(E)} − ${o.fmt(S)}| = ${r.toFixed(2)}R` : 'Set a stop to see this level in R.', l.near ? `Merged with ${l.near}, within 0.1 ATR.` : ''].filter(Boolean) });
+    }
+    if (T > 0 && risk) res.inWay = ahead.filter(l => dir > 0 ? l.px < T : l.px > T).map(l => ({ ...l, r: Math.abs(l.px - E) / risk }));
+    return res;
+  }
+
+  const api = { atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.PC = api;
 })(typeof window !== 'undefined' ? window : this);
