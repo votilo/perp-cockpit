@@ -109,12 +109,36 @@ async function run(mode) {
   out.chkWhy = [...d.querySelectorAll('#checks details ol')].map(o => o.textContent.replace(/\s+/g, ' ').trim().slice(0, 160)).slice(0, 3);
   out.vol = $('volLine').textContent; out.candleSvg = $('candles').innerHTML.length;
   const useBtn = d.querySelector('#stopZones button.use'); if (useBtn) { useBtn.click(); out.stopAfterUse = $('stop').value; }
+  // ---- asymmetry card and checks ----
+  const T = [], ok = (c, m) => T.push([!!c, m]), txt = id => $(id).textContent.replace(/\s+/g, ' ').trim();
+  const chk = t => { const c = [...d.querySelectorAll('#checks .chk')].find(x => x.querySelector('.ct').textContent === t); return c ? { st: c.querySelector('.ic').className.replace('ic ', ''), cd: c.querySelector('.cd').textContent } : null; };
+  const nvda = $('symIn').value === 'NVDAUSDT', [e0, s0, near, farT, wild] = nvda ? [182, 180, 186, 192, 260] : [49700, 49100, 50900, 51900, 90000];
+  d.querySelector('[data-v=long]').click(); type('risk', '100'); type('entry', e0); type('stop', s0); type('target', ''); type('minRr', '3'); type('hold', '24');
+  const start = txt('asTitle'); ok(/^3 to 1 starts at/.test(start), 'blank target shows where the minimum starts: ' + start);
+  ok(chk('Reward to risk after costs').st === 'info', 'no target is not a pass');
+  type('target', near); ok(txt('asTitle') === 'Not asymmetric after costs' && chk('Reward to risk after costs').st === 'fail', 'a 2R target before costs is under 3 after costs: ' + txt('asText'));
+  { const m = txt('asText').match(/You risk ([\d.]+) USDT/); ok(m && +m[1] > 98 && +m[1] < 104, 'loss shown is the risk typed plus any funding: ' + m?.[1]); }
+  type('minRr', '1.5'); ok(/^Asymmetric/.test(txt('asTitle')), 'lowering the minimum changes the verdict'); type('minRr', '3');
+  type('target', farT); ok(chk('Reward to risk after costs').st === 'pass', 'far enough target passes: ' + chk('Reward to risk after costs').cd); ok(chk('Levels on the way').st !== 'fail', 'levels on the way never fail a trade');
+  if (!nvda) { type('stop', '49463.8'); type('target', '51000'); if (mode === 'snapshot') ok(/tight stop/.test(txt('asTitle')), 'a payoff bought with a stop inside the noise is called out'); type('stop', s0); }
+  type('target', wild); ok(txt('asTitle') === 'Asymmetric only on paper' && chk('Reachable in your hold').st === 'fail', 'an out-of-reach target is called out');
+  type('target', e0 - 1); ok(/wrong side/.test(txt('asTitle')) && chk('Reward to risk after costs').st === 'fail', 'target on the wrong side fails');
+  type('target', farT); type('lev', '100'); ok(/not defined/.test(txt('asTitle')), 'liquidation before the stop comes first'); type('lev', nvda ? '10' : '25');
+  ok(chk('Your risk survives a losing run').st === 'fail', '5% a trade does not survive a losing run'); type('risk', '15'); ok(chk('Your risk survives a losing run').st === 'pass', 'a smaller risk does');
+  const det = d.querySelector('#asMore details'); det.open = true; const ck = d.querySelector('#checks details'); ck.open = true; type('risk', '16'); ok(d.querySelector('#asMore details').open && d.querySelector('#checks details').open, 'open explanations stay open when numbers update');
+  ok([...d.querySelectorAll('#checks .chk, #stopZones .zone, #targetZones .zone')].every(x => x.querySelectorAll('details li').length >= 2), 'every check and zone explains itself');
+  d.querySelector('[data-v=short]').click(); type('stop', e0 + (e0 - s0)); type('target', e0 - (farT - e0)); ok(chk('Reward to risk after costs').st === 'pass', 'short mirrors long: ' + chk('Reward to risk after costs').cd);
+  $('toJournal').click(); ok(+$('jTarget').value > 0, 'logging a setup saves its target');
+  type('stop', ''); ok(/Is it asymmetric/.test(txt('asTitle')) && $('asBody').hidden, 'no stop: prompt only');
+  ok(!/NaN|undefined|Infinity|null/.test(d.body.textContent), 'no broken numbers on the page'); ok(!errs.length, 'no script errors ' + errs.join());
+  out.tests = T;
   out.errs = errs;
   w.close();
   return out;
 }
 
 (async () => {
-  for (const m of (process.argv[2] ? process.argv[2].split(',') : ['live', 'nobybit'])) { console.log('=== mode', m); const o = await run(m); console.log(JSON.stringify(m === 'live' ? o : m === 'snapshot' ? {status:o.status, chips:o.chips, kpis:o.kpis, anaSrc:o.anaSrc, atr:o.atr, vol:o.vol, stopZones:o.stopZones, targetZones:o.targetZones, checks:o.checks, chkWhy:o.chkWhy, posHead:o.posHead, carry:o.carry, errs:o.errs} : {status:o.status, liq:o.kpis?.[3], anaSrc:o.anaSrc, checks:o.checks, errs:o.errs}, null, 1)); }
-  process.exit(0);
+  let bad = 0;
+  for (const m of (process.argv[2] ? process.argv[2].split(',') : ['live', 'nobybit', 'snapshot'])) { console.log('=== mode', m); const o = await run(m); for (const [c, t] of o.tests) { if (!c) bad++; console.log(c ? 'ok  ' : 'FAIL', t); } if (process.env.VERBOSE) console.log(JSON.stringify(m === 'live' ? o : m === 'snapshot' ? {status:o.status, chips:o.chips, kpis:o.kpis, anaSrc:o.anaSrc, atr:o.atr, vol:o.vol, stopZones:o.stopZones, targetZones:o.targetZones, checks:o.checks, chkWhy:o.chkWhy, posHead:o.posHead, carry:o.carry, errs:o.errs} : {status:o.status, liq:o.kpis?.[3], anaSrc:o.anaSrc, checks:o.checks, errs:o.errs}, null, 1)); }
+  console.log(bad ? `\n${bad} FAILED` : '\nAll page checks passed'); process.exit(bad ? 1 : 0);
 })();

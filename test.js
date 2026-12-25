@@ -30,12 +30,15 @@ is(PC.pickTier(tiers, 2500000).ded === 1200, 'picks second tier above first limi
 
 // Full plan: long BTC 50,000, stop 49,000, risk 100 USDT, 25x, account 2,000, fee 0.055%, step 0.001
 const p = PC.plan({ side: 'long', entry: 50000, stop: 49000, risk: 100, account: 2000, lev: 25, fee: 0.00055, mode: 'isolated', tiers, qtyStep: 0.001, minQty: 0.001 });
-near(p.qty, 0.1, 1e-9, 'qty = risk / distance');
-near(p.notional, 5000, 1e-6, 'notional'); near(p.im, 200, 1e-6, 'margin at 25x');
+near(p.rawQty, 100 / (1000 + 0.00055 * 99000), 1e-9, 'size = risk / (distance + fees both ways)');
+near(p.qty, 0.094, 1e-9, 'rounded down to the size step');
+near(p.notional, 4700, 1e-6, 'notional'); near(p.im, 188, 1e-6, 'margin at 25x');
+const pf = PC.plan({ side: 'short', entry: 50000, stop: 50250, risk: 100, account: 2000, lev: 25, fee: 0.00055, mode: 'isolated', mmr: 0.005, mmrAuto: false });
+near(pf.lossAtStop, 100, 1e-9, 'a stop-out costs exactly the risk you typed, fees included');
 near(p.liq, 48241.206, 0.001, 'plan liq'); is(!p.beforeStop, 'liq is beyond the stop');
 near(p.stopToLiq, 49000 - 48241.206, 0.001, 'stop-to-liq distance');
-near(p.tps[1].px, 52000, 1e-9, '2R target'); near(p.tps[1].gross, 200, 1e-9, '2R P&L');
-near(p.lossAtStop, 100 + 5000 * 0.00055 + 0.1 * 49000 * 0.00055, 1e-9, 'loss at stop incl fees');
+near(p.tps[1].px, 52000, 1e-9, '2R target'); near(p.tps[1].gross, 188, 1e-9, '2R P&L');
+near(p.lossAtStop, 0.094 * (1000 + 0.00055 * 99000), 1e-9, 'loss at stop incl fees'); is(p.lossAtStop <= 100, 'loss never exceeds the risk');
 // lev at stop: liq == stop
 const L2 = p.levAtStop; near(PC.liqIsolated('long', 50000, 0.1, L2, 0.005, 0), 49000, 1e-6, 'levAtStop puts liq on the stop');
 // Wide stop at high leverage: warning
@@ -43,8 +46,10 @@ const w = PC.plan({ side: 'long', entry: 50000, stop: 47000, risk: 100, account:
 is(w.beforeStop && w.warnings.length, 'warns when liq is before stop');
 // short side
 const s = PC.plan({ side: 'short', entry: 3000, stop: 3060, risk: 60, account: 1000, lev: 25, fee: 0.00055, mode: 'isolated', mmr: 0.005, mmrAuto: false });
-near(s.qty, 1, 1e-9, 'short qty'); near(s.liq, 3000 * 1.04 / 1.005, 1e-6, 'short liq'); is(!s.beforeStop, 'short liq beyond stop');
+near(s.qty, 60 / (60 + 0.00055 * 6060), 1e-9, 'short qty'); near(s.liq, 3000 * 1.04 / 1.005, 1e-6, 'short liq'); is(!s.beforeStop, 'short liq beyond stop');
 is(PC.plan({ side: 'long', entry: 100, stop: 101, risk: 10, lev: 10 }).errors.length === 1, 'rejects stop above entry on a long');
+is(PC.plan({ side: 'long', entry: 100, stop: 99, risk: 10, lev: 10, mode: 'cross' }).errors.length === 1, 'cross asks for an account size');
+is(PC.plan({ side: 'long', entry: 100, stop: 99.9, risk: 100, account: 500, lev: 10, mode: 'cross', mmr: 0.005 }).warnings.some(x => /margin needed/.test(x)), 'cross also warns when margin is more than the account');
 
 // Carry: long 10,000 notional, 0.01% per 8h -> pays 3/day, 21/week
 near(PC.carry('long', 10000, 0.0001, 8, 24), -3, 1e-9, 'long pays 1 day'); near(PC.carry('short', 10000, 0.0001, 8, 168), 21, 1e-9, 'short receives 1 week');
@@ -59,7 +64,7 @@ const tr = [
 ];
 const js = PC.journalStats(tr);
 is(js.closed === 2 && js.open === 1, 'journal counts'); near(js.winRate, 50, 1e-9, 'win rate');
-near(js.avgR, 0.5, 1e-9, 'average R'); near(js.pnl, 29, 1e-9, 'total P&L'); near(js.profitFactor, 3.9, 1e-9, 'profit factor');
+near(js.avgR, (39 / 20 - 1) / 2, 1e-9, 'average R is after fees'); near(js.pnl, 29, 1e-9, 'total P&L'); near(js.profitFactor, 3.9, 1e-9, 'profit factor');
 
 
 // ---- setup analysis ----
@@ -82,6 +87,73 @@ near(an.stopZones.find(z => z.label === '1.5 ATR').px, 97, 1e-9, '1.5 ATR stop z
 is(an.stopZones.some(z => /prior day low/.test(z.label) && Math.abs(z.px - 91.5) < 1e-9), 'stop below prior day low with 0.25 ATR buffer');
 const pdh = an.targetZones.find(z => z.label === 'Prior day high'); near(pdh.r, 2, 1e-9, 'prior day high is 2R');
 is(an.inWay.some(l => l.label === 'Prior day high'), 'prior day high is in the way of a 115 target');
+
+
+// equal highs count as one swing, not none
+const dbl = [1, 2, 3, 9, 4, 9, 3, 2, 1].map((v, k) => ({ t: k, o: v, h: v, l: v - 0.5, c: v }));
+is(PC.pivots(dbl, 3).highs.length === 1, 'a double top at the same price is still a level');
+
+// ---- asymmetry after costs ----
+const n2 = PC.netTrade({ side: 'long', entry: 100, stop: 99.5, target: 101, fee: 0.00055 });
+near(n2.rr, 1.46, 0.005, '0.5% stop, 2R before costs -> about 1.46 to 1'); near(n2.breakEven, 0.407, 0.001, 'needs about 41% wins, not 33%');
+near(PC.netTrade({ side: 'long', entry: 100, stop: 99.5, target: 101.5, fee: 0.00055 }).rr, 2.28, 0.005, '3R before costs -> about 2.28 to 1');
+const sh = PC.netTrade({ side: 'short', entry: 100, stop: 101, target: 95, fee: 0.001, fund: 0.05 });
+near(sh.win, 5 - 0.195 - 0.05, 1e-9, 'short win: fee on its own exit price, funding off'); near(sh.loss, 1 + 0.201 + 0.05, 1e-9, 'short loss');
+for (const side of ['long', 'short']) for (const k of [1, 3, 8]) {
+  const b = { side, entry: 100, stop: side === 'long' ? 99 : 101, fee: 0.00055, fund: 0.03 }, px = PC.targetForNet(b, k);
+  near(PC.netTrade({ ...b, target: px }).rr, k, 1e-9, `${side}: target price for ${k} to 1`);
+}
+is(PC.targetForNet({ side: 'short', entry: 100, stop: 140, fee: 0.001 }, 3) === null, 'no target when a short would need a price below zero');
+const T0 = 1.8e12, hh = 36e5;
+is(PC.fundingCount(T0, T0 + 3 * hh, 8, 2) === 0, 'hold ends before the next payment: none'); is(PC.fundingCount(T0, T0 + 3 * hh, 8, 24) === 3, '24h hold: three payments');
+is(PC.fundingCount(T0, T0 + 3 * hh, 8, 3) === 1, 'payment on the last hour counts'); near(PC.fundingCount(T0, null, 8, 12), 1.5, 1e-9, 'unknown next time: pro rata');
+near(PC.fundingPerCoin('long', 100, 0.0001, 3), 0.03, 1e-12, 'long pays positive funding'); is(PC.fundingPerCoin('short', 100, 0.0001, 3) === 0, 'funding received is not counted');
+
+near(PC.ncdf(1.96), 0.975, 1e-4, 'normal distribution');
+const rq = PC.reach(50, 100, 24); near(rq.range, 100, 1e-9, 'range over 24h = daily ATR'); near(PC.reach(50, 100, 6).range, 50, 1e-9, 'range over 6h is half');
+is(rq.st === 'pass' && PC.reach(80, 100, 24).st === 'warn' && PC.reach(120, 100, 24).st === 'fail', 'reach rule at half and full range');
+near(PC.reach(100, 100, 24).typicalHold, 96, 1e-9, 'twice the distance takes four times as long'); near(PC.reach(80, 100, PC.reach(80, 100, 24).typicalHold).ratio, 0.5, 1e-9, 'typical hold puts the target at half the range');
+
+// two-barrier odds: limits, then against a seeded simulation
+const lim = PC.twoBarrier(3, 1, 100); near(lim.target, 0.25, 1e-9, 'unlimited time: target chance = stop / (stop + target)'); near(lim.neither, 0, 1e-9, 'nothing left open');
+near(PC.twoBarrier(1e6, 1, 2).stop, 2 * (1 - PC.ncdf(0.5)), 2e-3, 'far target: stop chance matches the one-level formula');
+let seed = 12345; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+{ const up = 3, dn = 1, sd = 2, step = 0.05, steps = Math.round((sd / step) ** 2), N = 20000; let a = 0, b = 0;
+  for (let i = 0; i < N; i++) { let x = 0; for (let j = 0; j < steps; j++) { x += rnd() < 0.5 ? step : -step; if (x >= up - 1e-9) { a++; break; } if (x <= -dn + 1e-9) { b++; break; } } }
+  const q = PC.twoBarrier(up, dn, sd); near(q.target, a / N, 0.01, 'target-first chance against 20,000 simulated paths'); near(q.stop, b / N, 0.012, 'stop-first chance against the same paths'); }
+
+// losing runs
+near(PC.runChance(0.5, 2, 3), 3 / 8, 1e-12, '2 losses in a row in 3 coin flips'); near(PC.runChance(0.25, 1, 2), 1 - 0.0625, 1e-12, 'at least one loss in 2');
+{ let c = 0; const N = 20000; for (let i = 0; i < N; i++) { let r = 0, m = 0; for (let j = 0; j < 50; j++) { if (rnd() < 0.25) r = 0; else if (++r > m) m = r; } if (m >= 10) c++; } near(PC.runChance(0.25, 10, 50), c / N, 0.012, '10 in a row in 50 trades against simulation'); }
+is(PC.runChance(0.25, PC.longestRun(0.25, 50, 0.1), 50) >= 0.1 && PC.runChance(0.25, PC.longestRun(0.25, 50, 0.1) + 1, 50) < 0.1, 'longest 1-in-10 run');
+near(PC.runDrop(0.02, 10, true), 1 - 0.98 ** 10, 1e-12, 'compounding drop'); near(PC.runDrop(0.05, 10, false), 0.5, 1e-12, 'fixed-amount drop'); near(PC.runDrop(PC.riskForDrop(0.2, 12, true), 12, true), 0.2, 1e-12, 'risk that keeps the drop to 20%');
+
+// exits: with no edge every way out averages the same loss, the costs
+for (const side of ['long', 'short']) {
+  const ex = PC.exitPlans({ side, entry: 100, stop: side === 'long' ? 99 : 101, target: side === 'long' ? 104 : 96, fee: 0.00055 });
+  for (const x of ex) near(x.outs.reduce((q, y) => q + y.p, 0), 1, 1e-12, `${side} ${x.key}: chances add to 1`);
+  near(ex[1].ev, ex[0].ev, 1e-9, 'half off early: same average by chance'); near(ex[2].ev, ex[0].ev, 1e-9, 'stop to entry: same average by chance'); near(ex[0].ev, -0.11, 1e-3, 'and that average is the fees');
+  is(ex[1].bestRr < ex[0].bestRr && ex[1].pFull < ex[0].pFull, 'part off: smaller best case, fewer full losses');
+}
+is(PC.exitPlans({ side: 'long', entry: 100, stop: 99, target: 101.2, fee: 0 }) === null, 'no split shown when the target is near 1R');
+// a farther target earns nothing by itself
+{ const b = { side: 'long', entry: 100, stop: 99, fee: 0.00055 }, ev = k => { const n = PC.netTrade({ ...b, target: PC.targetForNet(b, k) }); return n.chance * n.win - (1 - n.chance) * n.loss; }; near(ev(8), ev(1), 1e-3, 'chance alone: 8 to 1 loses the same per trade as 1 to 1'); }
+
+// own record: only trades aimed about as far count, and only at 20 or more
+const mkT = (R, win) => ({ side: 'long', entry: 100, stop: 99, target: 100 + R, exit: win ? 100 + R : 99, qty: 1, fees: 0.1 });
+const mix = [...Array.from({ length: 30 }, (_, i) => mkT(1, i % 10 < 7)), ...Array.from({ length: 12 }, (_, i) => mkT(4, i < 3))];
+is(PC.similarTrades(mix, 4).n === 12 && !PC.similarTrades(mix, 4).enough, 'near-target wins are not used to judge a far target');
+const sm = PC.similarTrades(mix, 1); near(sm.win, 0.7, 1e-9, 'similar win rate'); near(sm.mean, 0.7 - 0.3 - 0.1, 1e-9, 'similar average after fees'); is(sm.winLo < 0.7 && sm.winHi > 0.7 && sm.enough, 'range around the win rate');
+is(PC.tradeStats({ side: 'long', entry: 100, stop: 99, exit: 102 }).pnl === null && PC.tradeStats({ side: 'long', entry: 100, stop: 99, exit: 102 }).win, 'a trade without a size still counts as a win');
+
+// zones after costs, with daily and weekly swings
+const dayC = zig.map((x, i) => ({ t: i, o: x.o + 100, h: x.h * 3 + 100, l: x.l + 97, c: x.c + 100 }));
+const lv2 = PC.levels({ price: 100, tfName: '1h', day: dayC, week: dayC.map(x => ({ ...x, h: x.h + 20 })), atrV: 2 });
+is(lv2.some(l => l.label === 'Daily swing high' && l.kind === 'swingD') && lv2.some(l => l.label === 'Weekly swing high'), 'daily and weekly swings are levels');
+const a2 = PC.analyse({ side: 'long', entry: 100, stop: 98, target: 131, atrV: 2, lv: lv2, tfName: '1h', fmt, when, fee: 0.00055, fund: 0, minRr: 3, atrD: 15, hold: 24 });
+is(a2.targetZones.every(z => z.group === (z.reach.ratio > 1 ? 'far' : z.net.rr < 3 ? 'near' : 'pays')), 'targets grouped by pay and reach'); is(['far', 'near', 'pays'].every(g => a2.targetZones.some(z => z.group === g)), 'all three groups appear');
+is(a2.stopZones.every(z => z.pays > 100 && z.costR > 0 && z.why.length > 3), 'every stop zone says what it costs and where it pays');
+is(!PC.analyse({ side: 'long', entry: 100, stop: 102, atrV: 2, lv: lv2, tfName: '1h', fmt, when }).targetZones.some(z => z.net), 'no payoff shown for a stop on the wrong side');
 
 console.log(fails ? `\n${fails} FAILED` : '\nAll maths checks passed');
 process.exit(fails ? 1 : 0);

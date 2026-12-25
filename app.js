@@ -146,7 +146,7 @@ const VENUES = ['Bybit', 'OKX', 'Bitget', 'Deribit', 'Binance'];
 
 // ---------- candles: Bybit first, OKX fallback ----------
 const TFS = { '15': { by: '15', okx: '15m', ms: 9e5, n: 200, name: '15m' }, '60': { by: '60', okx: '1H', ms: 36e5, n: 200, name: '1h' }, '240': { by: '240', okx: '4H', ms: 144e5, n: 200, name: '4h' },
-  'D': { by: 'D', okx: '1Dutc', ms: 864e5, n: 60, name: '1d' }, 'W': { by: 'W', okx: '1Wutc', ms: 6048e5, n: 20, name: '1w' } };
+  'D': { by: 'D', okx: '1Dutc', ms: 864e5, n: 200, name: '1d' }, 'W': { by: 'W', okx: '1Wutc', ms: 6048e5, n: 104, name: '1w' } };
 const rowsToC = rows => rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4] })).filter(x => fin(x.c)).sort((p, q) => p.t - q.t);
 async function loadCandles(sym) {
   const i = info(sym), keys = Object.keys(TFS);
@@ -164,7 +164,7 @@ async function loadCandles(sym) {
 const closed = (c, k) => (c || []).filter(x => x.t + TFS[k].ms <= (snapAt || Date.now()));
 
 // ---------- state ----------
-const S = Object.assign({ sym: 'BTCUSDT', side: 'long', mode: 'isolated', risk: '100', riskUnit: 'usdt', account: '2000', fee: '0.055', hold: '24', tf: '60', lev: {}, recent: [] },
+const S = Object.assign({ sym: 'BTCUSDT', side: 'long', mode: 'isolated', risk: '100', riskUnit: 'usdt', account: '2000', fee: '0.055', hold: '24', minRr: '3', tf: '60', lev: {}, recent: [] },
   store.get('pc-settings', {}));
 let data = {}, candles = null, snapAt = null, readAt = null, timer = null, loadSeq = 0, tab = store.get('pc-tab', 'risk');
 const save = () => store.set('pc-settings', S);
@@ -180,6 +180,14 @@ function dp(px) {
 const fp = (x, d) => fin(x) ? x.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) : '–';
 const fu = (x, d = 2) => fin(x) ? (x < 0 ? '−' : '') + Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) : '–';
 const fsign = (x, d = 2) => fin(x) ? (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) : '–';
+// Swap a block's HTML without closing the "How this was worked out" sections the reader has open.
+function setHtml(id, html) {
+  const el = $(id), key = x => x.dataset.k || '', open = new Set([...el.querySelectorAll('details[open]')].map(key));
+  el.innerHTML = html;
+  if (open.size) el.querySelectorAll('details').forEach(x => { if (open.has(key(x))) x.open = true; });
+}
+const how = (k, why, label = 'How this was worked out') => `<details data-k="${esc(k)}"><summary>${label}</summary><ol>${why.filter(Boolean).map(w => `<li>${esc(w)}</li>`).join('')}</ol></details>`;
+const pc0 = x => `${(x * 100).toFixed(x > 0 && x < 0.095 ? 1 : 0)}%`;
 const pct = (x, d = 2) => fin(x) ? (x < 0 ? '−' : '') + Math.abs(x).toFixed(d) + '%' : '–';
 const spct = (x, d = 2) => fin(x) ? (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x).toFixed(d) + '%' : '–';
 const mUsd = x => !fin(x) ? '–' : x >= 1e9 ? '$' + (x / 1e9).toFixed(2) + 'bn' : '$' + (x / 1e6).toFixed(x >= 1e8 ? 0 : 1) + 'm';
@@ -230,7 +238,7 @@ function setSym(s) {
   if (!s.endsWith('USDT') && !(inst?.list?.[s])) s += 'USDT';
   if (inst?.list && !inst.list[s]) { $('status').textContent = `${s} isn't a Bybit USDT perpetual. Pick one from the list.`; return; }
   S.sym = s; S.recent = [s, ...S.recent.filter(x => x !== s)].slice(0, 6); save();
-  $('symIn').value = s; $('entry').value = ''; $('stop').value = ''; $('target').value = ''; candles = null;
+  $('symIn').value = s; $('entry').value = ''; $('stop').value = ''; $('target').value = ''; candles = null; renderMin();
   $('lev').value = defaultLev(s);
   data = {}; renderAll(); load();
 }
@@ -251,11 +259,24 @@ function renderHeader() {
   $('chips').innerHTML = VENUES.map(v => { const r = data[v]; const s = !r ? 'reading' : r.ok ? (snapAt ? 'snapshot' : 'live') : r.why; return `<span class="chip ${r && !r.ok ? 'down' : ''}"><b>${v}</b> ${s}</span>`; }).join('');
 }
 
+const minRr = () => { const k = num($('minRr').value); return k > 0 ? k : 3; };
+const holdH = () => { const h = num($('hold').value); return h > 0 ? h : 24; };
+const pageNow = () => snapAt || Date.now();
+// Funding over the expected hold: Bybit's rate first, otherwise the first venue that answered.
+function fundingOf(E) {
+  const v = VENUES.find(x => data[x]?.ok && fin(data[x].d.rate)); if (!v) return null;
+  const x = data[v].d, hold = holdH(), n = PC.fundingCount(pageNow(), x.next, x.intervalH, hold, x.continuous);
+  return { v, rate: x.rate, intervalH: x.intervalH, next: x.next, n, signed: PC.carry(S.side, E, x.rate, x.intervalH, n * x.intervalH), perCoin: PC.fundingPerCoin(S.side, E, x.rate, n) };
+}
+/* The target in play: yours, or, with the box blank, the price that pays your minimum after costs. */
 function targetOf(p) {
   if (!p || p.errors?.length) return null;
-  const T = num($('target').value), E = p.inputs.e, dist = Math.abs(E - p.inputs.st), dir = S.side === 'long' ? 1 : -1;
-  const px = T > 0 ? T : E + dir * 2 * dist, r = dir * (px - E) / dist, gross = p.qty * dir * (px - E);
-  return { px, r, gross, net: gross - p.openFee - p.qty * px * p.inputs.fee, custom: T > 0 };
+  const T = num($('target').value), E = p.inputs.e, dir = S.side === 'long' ? 1 : -1, k = minRr(), fd = fundingOf(E);
+  const base = { side: S.side, entry: E, stop: p.inputs.st, fee: p.inputs.fee, fund: fd?.perCoin || 0 };
+  if (T > 0 && dir * (T - E) <= 0) return { wrong: true, custom: true, px: T, base, fd, k };
+  const px = T > 0 ? T : PC.targetForNet(base, k); if (!(px > 0)) return null;
+  const net = PC.netTrade({ ...base, target: px });
+  return { px, custom: T > 0, r: net.gross, net, k, base, fd, winUsd: net.win * p.qty, lossUsd: net.loss * p.qty };
 }
 function planInputs() {
   const acct = num($('account').value), rv = num($('risk').value), i = info(S.sym), b = data.Bybit?.ok ? data.Bybit.d : null;
@@ -290,12 +311,12 @@ function renderNumbers() {
   $('planErr').innerHTML = ''; $('planOut').hidden = false;
   const base = info(S.sym).base, d = dp(p.inputs.e), qd = qtyDp();
   $('planKpis').innerHTML = [
-    ['Size', `${fp(p.qty, qd)} ${esc(base)}`, p.qty !== p.rawQty ? `rounded down to Bybit's step; risk ${fu(p.riskActual)} USDT` : `${pct(p.stopDistPct)} to your stop`],
+    ['Size', `${fp(p.qty, qd)} ${esc(base)}`, p.qty !== p.rawQty ? `rounded down to Bybit's step` : `${pct(p.stopDistPct)} to your stop`],
     ['Notional', fu(p.notional, 0) + ' USDT', p.effLev != null ? `${p.effLev.toFixed(1)}x your account` : ''],
     ['Margin', fu(p.im) + ' USDT', p.marginPct != null ? `${pct(p.marginPct, 1)} of account at ${p.inputs.lev}x` : ''],
     ['Liquidation', fp(p.liq, d), `${pct(p.liqDistPct)} from entry · ${S.mode}`],
     ['Stop to liquidation', (p.beforeStop ? '−' : '') + fp(Math.abs(p.stopToLiq), d), p.beforeStop ? 'liquidation is first' : `${pct(p.stopToLiqPct)} of price beyond your stop`],
-    ['Loss at stop', fu(p.lossAtStop) + ' USDT', `incl. ${fu(p.lossAtStop - p.riskActual)} fees`],
+    ['Loss at stop', fu(p.lossAtStop) + ' USDT', `${fu(p.riskActual)} price + ${fu(p.lossAtStop - p.riskActual)} fees`],
     ['Liq. hits stop at', p.levAtStop == null ? 'n/a in cross' : !fin(p.levAtStop) ? 'never' : p.levAtStop.toFixed(1) + 'x', 'leverage where the two meet'],
     ['Maint. margin', (p.mmr * 100).toFixed(2) + '%', src === 'bybit' ? 'Bybit tier' : src]
   ].map(([k, v, s]) => `<div class="kpi"><small>${esc(k)}</small><div class="big">${v}</div><small>${esc(s)}</small></div>`).join('');
@@ -308,9 +329,10 @@ function renderNumbers() {
   const pts = [['Liq', p.liq, 'var(--neg)'], ['Stop', p.inputs.st, 'var(--warn)'], ['Entry', p.inputs.e, 'var(--ink)'], ...p.tps.map(t => [t.k + 'R', t.px, 'var(--pos)'])];
   const lo = Math.min(...pts.map(x => x[1])), hi = Math.max(...pts.map(x => x[1])), sp = hi - lo || 1;
   $('planBar').innerHTML = '<div class="track"></div>' + pts.map(([l, v, c], k) => `<div class="m" style="left:${4 + (v - lo) / sp * 92}%;${k % 2 ? 'top:24px' : ''}"><i style="background:${c}"></i>${l}</div>`).join('');
-  const tgt = targetOf(p);
-  const tgtCell = tgt && !p.tps.some(t => Math.abs(t.px - tgt.px) < 1e-9) ? `<div style="grid-column:1/-1"><small class="soft">Your target · ${tgt.r.toFixed(2)}R</small><b>${fp(tgt.px, d)}</b><small class="${tgt.gross >= 0 ? 'pos' : 'neg'}">${fsign(tgt.gross)} USDT</small> <small class="soft">${fu(tgt.net)} after fees</small></div>` : '';
-  $('tpLadder').innerHTML = tgtCell + p.tps.map(t => `<div><small class="soft">${t.k}R</small><b>${fp(t.px, d)}</b><small class="pos">+${fu(t.gross)} USDT</small><br><small class="soft">${fu(t.net)} after fees</small></div>`).join('');
+  const tgt = targetOf(p), base1 = { side: S.side, entry: p.inputs.e, stop: p.inputs.st, fee: p.inputs.fee, fund: fundingOf(p.inputs.e)?.perCoin || 0 };
+  const cell = (lab, px, n, cls = '') => `<div${cls}><small class="soft">${esc(lab)}</small><b>${fp(px, d)}</b><small class="${n.win > 0 ? 'pos' : 'neg'}">${fsign(n.win * p.qty)} USDT</small><br><small class="soft">${n.rr.toFixed(2)} to 1 after costs</small></div>`;
+  $('tpLadder').innerHTML = (tgt && !tgt.wrong ? cell(tgt.custom ? `Your target · ${tgt.r.toFixed(2)}R before costs` : `Pays your minimum of ${tgt.k} to 1`, tgt.px, tgt.net, ' style="grid-column:1/-1"') : '')
+    + p.tps.filter(t => t.px > 0).map(t => cell(`${t.k}R`, t.px, PC.netTrade({ ...base1, target: t.px }))).join('');
   $('planFoot').textContent = S.mode === 'cross'
     ? "Cross estimate assumes this is your only open position and your whole account balance backs it. Other positions and collateral haircuts move the real number."
     : "Bybit's isolated formula: maintenance margin from the risk-limit tier for this position size, before any extra margin you add. Fees to close can move it slightly.";
@@ -319,7 +341,7 @@ function renderNumbers() {
 function renderCarry() {
   const p = currentPlan(); const nominal = p.errors.length ? 10000 : p.notional;
   $('carryHead').textContent = `Funding on ${S.side === 'long' ? 'a long' : 'a short'} ${S.sym.replace(/USDT$/, '')} of ${fu(nominal, 0)} USDT`;
-  $('carrySub').textContent = p.errors.length ? 'No valid setup on the Risk tab yet, so this uses 10,000 USDT notional.' : 'Notional from your Risk tab. Negative means you pay.';
+  $('carrySub').textContent = p.errors.length ? 'No valid setup on the Plan tab yet, so this uses 10,000 USDT notional.' : 'Notional from your Plan tab. Negative means you pay.';
   const rows = VENUES.map(v => {
     const r = data[v]; if (!r?.ok) return `<tr><td>${v}</td><td colspan="6" class="soft">${r ? r.why : 'reading'}</td></tr>`;
     const x = r.d, day = PC.carry(S.side, nominal, x.rate, x.intervalH, 24), wk = PC.carry(S.side, nominal, x.rate, x.intervalH, 168);
@@ -376,8 +398,8 @@ function renderPos() {
 function renderAnalysis() {
   document.querySelectorAll('#tfSeg button').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.tf));
   const tfk = S.tf, tfn = TFS[tfk].name;
-  if (!candles) { $('anaSrc').textContent = readAt ? "Candles didn't load for this symbol, so the analysis is off. The sizing below still works." : 'Reading candles…'; ['candles', 'candLeg', 'atrTable', 'volLine', 'stopZones', 'targetZones', 'checks', 'chkSum'].forEach(id => $(id).innerHTML = ''); return; }
-  const p = currentPlan(), E = num($('entry').value), Sx = num($('stop').value), dir = S.side === 'long' ? 1 : -1;
+  if (!candles) { $('anaSrc').textContent = readAt ? "Candles didn't load for this symbol, so the analysis is off. The sizing below still works." : 'Reading candles…'; ['candles', 'candLeg', 'atrTable', 'volLine', 'stopZones', 'targetZones', 'checks', 'chkSum'].forEach(id => $(id).innerHTML = ''); renderAsym(currentPlan(), null, null); return; }
+  const p = currentPlan(), E = num($('entry').value), Sx = num($('stop').value), dir = S.side === 'long' ? 1 : -1, hold = holdH();
   const m = markOf(), price = m?.px || candles.tf['60'].slice(-1)[0]?.c;
   const d = dp(price), f = x => fp(x, d);
   const cc = closed(candles.tf[tfk], tfk), atrs = {};
@@ -385,20 +407,34 @@ function renderAnalysis() {
   const atrV = atrs[tfk];
   $('anaSrc').textContent = `${candles.src} ${S.sym} candles, read ${fT(candles.at)}${snapAt ? ' (saved snapshot)' : ''}. ATR and swings use closed candles only.`;
   const lv = PC.levels({ price, tfName: tfn, c1: cc, c4: closed(candles.tf['240'], '240'), day: closed(candles.tf.D, 'D'), week: closed(candles.tf.W, 'W'), atrV });
-  const tgt = targetOf(p);
-  const an = PC.analyse({ side: S.side, entry: E || price, stop: Sx, target: tgt?.px, atrV, lv, tfName: tfn, fmt: f, when: fT });
+  const tgt = targetOf(p), eff = E || price, k = minRr();
+  const an = PC.analyse({ side: S.side, entry: eff, stop: Sx, target: tgt?.wrong ? null : tgt?.px, atrV, lv, tfName: tfn, fmt: f, when: fT,
+    fee: (num($('fee').value) ?? 0) / 100, fund: fundingOf(eff)?.perCoin || 0, minRr: k, atrD: atrs.D, hold });
   // ATR table
   const dist = E > 0 && Sx > 0 ? Math.abs(E - Sx) : null;
   $('atrTable').innerHTML = `<thead><tr><th>Timeframe</th><th>ATR(14)</th><th>% of price</th><th>Your stop</th></tr></thead><tbody>${['15', '60', '240', 'D'].map(k => `<tr class="${k === tfk ? 'me' : ''}"><td>${TFS[k].name}</td><td>${atrs[k] ? f(atrs[k]) : '–'}</td><td>${atrs[k] ? pct(atrs[k] / price * 100) : '–'}</td><td>${dist && atrs[k] ? (dist / atrs[k]).toFixed(2) + ' ATR' : '–'}</td></tr>`).join('')}</tbody>`;
-  const dc = closed(candles.tf.D, 'D').slice(-21), rv = PC.realisedVol(dc, 365), hold = num($('hold').value) || 24;
-  const mv = atrs.D ? atrs.D * Math.sqrt(hold / 24) : null;
-  $('volLine').innerHTML = `${rv != null ? `Daily realised volatility over the last ${dc.length - 1} days: <b>${pct(rv, 0)}</b> a year. ` : ''}${mv ? `Over your ${hold}h hold, a typical move is about <b>±${f(mv)}</b> (${pct(mv / price * 100)}), worked out as daily ATR ${f(atrs.D)} × √(${hold} ÷ 24).` : ''}`;
+  const dc = closed(candles.tf.D, 'D').slice(-21), rv = PC.realisedVol(dc, 365), q0 = PC.reach(1, atrs.D, hold);
+  $('volLine').innerHTML = `${rv != null ? `Daily realised volatility over the last ${dc.length - 1} days: <b>${pct(rv, 0)}</b> a year. ` : ''}${q0 ? `Over your ${hold}h hold, expect about <b>${f(q0.range)}</b> (${pct(q0.range / price * 100)}) from high to low: daily ATR ${f(atrs.D)} × √(${hold} ÷ 24). Your entry sits somewhere inside that range, so a normal run one way is about half, <b>${f(q0.range / 2)}</b>.` : ''}`;
   // zones
-  const zoneHtml = (z, kind) => `<div class="zone"><div class="zh"><div><b>${f(z.px)}</b> <small>${esc(z.label)} · ${pct(Math.abs(z.px - (E || price)) / (E || price) * 100)} from entry${z.r != null ? ` · ${z.r.toFixed(2)}R` : ''}${kind === 'stop' && atrV ? ` · ${(Math.abs(z.px - (E || price)) / atrV).toFixed(1)} ${tfn} ATR` : ''}${kind === 'stop' ? liqNote(z.px) : ''}</small></div><button class="use" type="button" data-use="${kind}" data-px="${z.px}">Use</button></div><details><summary>How this was worked out</summary><ol>${z.why.map(w => `<li>${esc(w)}</li>`).join('')}<li>Data: ${esc(candles.src)} candles read ${esc(fT(candles.at))}.</li></ol></details></div>`;
-  $('stopZones').innerHTML = an.stopZones.map(z => zoneHtml(z, 'stop')).join('') || '<p class="note">Not enough candle history for stop zones.</p>';
-  $('targetZones').innerHTML = an.targetZones.map(z => zoneHtml(z, 'target')).join('') || '<p class="note">No levels found ahead of your entry in the candles read.</p>';
-  drawCandles(candles.tf[tfk].slice(-80), { E, S: Sx, T: tgt?.px, L: p.errors?.length ? null : p.liq }, lv, price, d);
-  renderChecks(p, { atrV, atrs, tfn, lv, an, tgt, dist, price, f, hold });
+  const cur = { stop: Sx, target: num($('target').value) };
+  const zone = (z, kind, l1, l2) => { const on = cur[kind] > 0 && Math.abs(cur[kind] - z.px) < 0.6 * Math.pow(10, -dp(z.px));
+    return `<div class="zone"><div class="zh"><div><b>${f(z.px)}</b> <small>${esc(z.label)} · ${pct(Math.abs(z.px - eff) / eff * 100)} away</small><small class="zl">${l1}</small>${l2 ? `<small class="zl">${l2}</small>` : ''}</div><button class="use" type="button" aria-pressed="${on}" data-use="${kind}" data-px="${z.px}">${on ? 'In use' : 'Use'}</button></div>${how(kind + z.label + f(z.px), [...z.why, `Data: ${candles.src} candles read ${fT(candles.at)}.`])}</div>`; };
+  const reachTxt = q => !q ? '' : q.st === 'pass' ? `<span class="pos">within a normal ${hold}h run</span>` : q.st === 'warn' ? `<span class="warnc">a stretch in ${hold}h</span>` : `<span class="neg">unlikely in ${hold}h</span>`;
+  setHtml('stopZones', an.stopZones.map(z => zone(z, 'stop',
+    `${z.noise.toFixed(1)} ${tfn} ATR${z.noise < 0.995 ? ' <span class="warnc">(inside normal noise)</span>' : ''} · costs add ${(z.costR * 100).toFixed(0)}%${liqNote(z.px)}`,
+    z.pays ? `Pays ${k} to 1 from ${f(z.pays)}${z.reach ? ', ' + reachTxt(z.reach) : ''}` : '')).join('') || '<p class="note">Not enough candle history for stop zones.</p>');
+  const tz = z => zone(z, 'target', z.net ? `<b class="${z.net.rr >= k && z.group !== 'far' ? 'pos' : 'soft'}">${z.net.win > 0 ? z.net.rr.toFixed(2) + ' to 1' : 'a loss'}</b> after costs${z.net.win > 0 ? ` · needs ${pc0(z.net.breakEven)} wins` : ''}` : 'Set a stop to see what this pays', reachTxt(z.reach));
+  const grp = g => an.targetZones.filter(z => z.group === g), pays = grp('pays'), near = grp('near'), far = grp('far'), hasStop = an.targetZones.some(z => z.net);
+  const more = (key, label, list) => list.length ? `<details class="more" data-k="${key}"><summary>${label}</summary>${list.map(tz).join('')}</details>` : '';
+  const pickFar = far.filter(z => z.major).concat(far.filter(z => !z.major)).slice(0, 6).sort((a, b) => Math.abs(a.px - eff) - Math.abs(b.px - eff));
+  setHtml('targetZones', !an.targetZones.length ? `<p class="note">No levels found ${dir > 0 ? 'above' : 'below'} your entry in the candles read.</p>`
+    : (hasStop ? `<p class="zg">Pay ${k} to 1 or more, inside the range expected over ${hold}h</p>` : '')
+      + (pays.slice(0, 5).map(tz).join('') || `<p class="note">None. ${near.length ? `The levels inside that range pay less than ${k} to 1 with this stop.` : 'No level sits inside that range.'} A longer hold, a better entry or a closer stop that still clears the noise would change that.</p>`)
+      + more('near', `${near.length} closer level${near.length === 1 ? '' : 's'} that pay${near.length === 1 ? 's' : ''} less than ${k} to 1`, near)
+      + more('far', `${far.length > pickFar.length ? pickFar.length + ' of ' + far.length : far.length} level${far.length === 1 ? '' : 's'} beyond the ${hold}h range`, pickFar));
+  drawCandles(candles.tf[tfk].slice(-80), { E, S: Sx, T: tgt?.wrong ? null : tgt?.px, tName: tgt?.custom ? 'Target' : `${k} to 1`, L: p.errors?.length ? null : p.liq }, lv, price, d);
+  renderAsym(p, tgt, { atrs, f, hold, tfn, noise: atrV && dist ? dist / atrV : null });
+  renderChecks(p, { atrV, atrs, tfn, lv, an, tgt, dist, price, f, hold, k });
 }
 function liqNote(stopPx) {
   const e = num($('entry').value), lev = num($('lev').value);
@@ -429,58 +465,126 @@ function renderChecks(p, o) {
   add(p.beforeStop ? 'fail' : 'pass', 'Liquidation beyond your stop', p.beforeStop ? `Liquidation at ${f(p.liq)} comes before your stop.` : `${pct(p.stopToLiqPct)} of price between your stop and liquidation at ${f(p.liq)}.`,
     [S.mode === 'cross' ? `Cross: liquidation where account equity (${fu(p.inputs.acct, 0)} USDT less fees, plus P&L) falls to maintenance margin, assuming this is your only position` : (dir > 0 ? 'Isolated, Bybit formula: (entry × size − entry × size ÷ leverage − deduction) ÷ (size × (1 − MMR))' : 'Isolated, Bybit formula: (entry × size + entry × size ÷ leverage + deduction) ÷ (size × (1 + MMR))'),
      `Inputs: entry ${f(E)}, size ${fp(p.qty, qtyDp())}, leverage ${p.inputs.lev}x, MMR ${(p.mmr * 100).toFixed(2)}%${p.ded ? ', deduction ' + fu(p.ded, 0) : ''} (${p.inputs.mmrSource === 'bybit' ? "Bybit's risk-limit tier for this size" : p.inputs.mmrSource})`, `Result: ${f(p.liq)}; stop ${f(Sx)}`, p.levAtStop && fin(p.levAtStop) ? `The two meet at about ${p.levAtStop.toFixed(1)}x.` : '', 'Rule: passes when the stop fills first.'].filter(Boolean));
-  // 4 room to target
-  const T = o.tgt, inWay = o.an.inWay;
-  if (T) {
-    const first = inWay[0];
-    const st = !first ? 'pass' : first.r >= 2 ? 'pass' : first.r >= 1 ? 'warn' : 'fail';
-    add(st, 'Room to your target', first ? `${first.label} at ${f(first.px)} sits at ${first.r.toFixed(2)}R, before your ${T.r.toFixed(2)}R target.` : `No level found between entry and your ${T.r.toFixed(2)}R target.`,
-      [`Target ${f(T.px)}${T.custom ? ' (yours)' : ' (2R, since the target box is blank)'}`, `Levels checked: ${tfn} and 4h swing highs and lows, prior day and week high and low, round numbers`, ...inWay.slice(0, 4).map(l => `${l.label} ${f(l.px)} = ${l.r.toFixed(2)}R${l.why.at ? ' (' + fT(l.why.at) + ')' : ''}`), 'Rule: the first level in the way at 2R or more passes, 1 to 2R is a caution, under 1R fails, because price often stalls at levels where it turned before.']);
+  const T = o.tgt, k = o.k, N = T && !T.wrong ? T.net : null;
+  // 4 net reward to risk
+  if (T?.wrong) add('fail', 'Reward to risk after costs', `Your target ${f(T.px)} is on the losing side of a ${S.side} from ${f(E)}.`, [`A ${S.side} needs its target ${dir > 0 ? 'above' : 'below'} the entry. Change the target or the side.`]);
+  else if (N) {
+    const why = netWhy(T, p, f);
+    if (T.custom) add(N.rr >= k - 0.005 ? 'pass' : 'fail', 'Reward to risk after costs', N.win > 0 ? `${N.rr.toFixed(2)} to 1 after costs, ${N.gross.toFixed(2)}R before. ${N.rr >= k - 0.005 ? 'At or above' : 'Below'} your minimum of ${k}.` : 'Fees and funding eat the whole gain at this target.', [...why, `Rule: at or above your minimum of ${k} passes, below it fails. You set the minimum above.`]);
+    else add('info', 'Reward to risk after costs', `No target set. This stop pays ${k} to 1 from ${f(T.px)}.`, [...why, `That price is where the win after costs is exactly ${k} times the loss after costs. The checks below use it until you set a target.`]);
+  } else add('fail', 'Reward to risk after costs', `No price pays ${k} to 1 on this short: it would have to fall below zero.`, ['Use a closer stop or a lower minimum.']);
+  // 5 reach
+  const rc = N ? PC.reach(N.g, o.atrs.D, o.hold) : null, tn = T?.custom ? 'Your target' : `The ${k} to 1 price`;
+  if (rc) add(rc.st, 'Reachable in your hold', `${tn} is ${pct(N.g / E * 100)} away. ${rc.st === 'pass' ? `A normal run in ${o.hold}h.` : `A normal ${o.hold}h run is about ${pct(rc.range / 2 / E * 100)}; a run this far is normal over about ${hrs(rc.typicalHold)}.`}`,
+    [`Expected high-to-low range over ${o.hold}h = daily ATR ${f(o.atrs.D)} × √(${o.hold} ÷ 24) = ${f(rc.range)}`, `Distance ${f(N.g)} ÷ ${f(rc.range)} = ${rc.ratio.toFixed(2)} of that range`,
+     `If price moves at random, the chance it touches this level at any point in ${o.hold}h, stop ignored, is about ${pc0(rc.touch)}`, `Hold at which this distance is half the expected range: 24 × (2 × ${f(N.g)} ÷ ${f(o.atrs.D)})² = ${hrs(rc.typicalHold)}`,
+     'Rule: up to half the range passes, since entry sits inside the range and a one-way run averages half of it. Up to the full range is a caution, beyond it fails.', 'Limits: past volatility, and big moves happen more often than a random walk says.']);
+  // 6 levels on the way
+  if (N) {
+    const way = o.an.inWay, minPx = PC.targetForNet(T.base, k), before = way.filter(l => l.major && (minPx == null || (dir > 0 ? l.px < minPx : l.px > minPx))), majors = way.filter(l => l.major);
+    const nm = l => `${l.label.toLowerCase()} ${f(l.px)}`, below = N.rr < k - 0.005;
+    add(before.length ? 'warn' : 'pass', 'Levels on the way', before.length ? `Price has to get through the ${before.slice(0, 2).map(nm).join(' and the ')}${before.length > 2 ? ` and ${before.length - 2} more` : ''} before it ${below ? 'reaches your target' : `pays ${k} to 1`}.`
+      : majors.length ? `No daily or weekly level before ${k} to 1. After that comes the ${nm(majors[0])}.` : 'No daily or weekly level between your entry and the target.',
+      [`Between entry and ${f(T.px)}: ${way.length} level${way.length === 1 ? '' : 's'}, ${majors.length} of them daily or weekly`, ...[...new Set([...before.slice(0, 5), ...way.slice(0, 5)])].sort((a, b) => Math.abs(a.px - E) - Math.abs(b.px - E)).slice(0, 7).map(l => `${l.label} ${f(l.px)}: ${l.net.win > 0 ? l.net.rr.toFixed(2) + ' to 1' : 'a loss'} after costs${l.level.why.at ? ' (' + fT(l.level.why.at) + ')' : ''}`),
+       'Rule: a level on the way is a place to watch, not a wall, so this never fails a trade. It is a caution when a daily or weekly level has to break before the trade pays your minimum.', 'Lower-timeframe swings and round numbers are listed but do not count.']);
   }
-  // 5 reward:risk vs your record
-  if (T) {
-    const be = 1 / (1 + T.r) * 100, js = PC.journalStats(J), rows = J.map(PC.tradeStats).filter(x => !x.open && fin(x.r));
-    const wins = rows.filter(x => x.r > 0), losses = rows.filter(x => x.r <= 0);
-    const aw = wins.length ? wins.reduce((s, x) => s + x.r, 0) / wins.length : null, al = losses.length ? losses.reduce((s, x) => s + x.r, 0) / losses.length : null;
-    const why = [`Reward:risk = (target − entry) ÷ (entry − stop) = ${T.r.toFixed(2)}`, `Break-even win rate if every trade ends at the target or the stop = 1 ÷ (1 + ${T.r.toFixed(2)}) = ${be.toFixed(1)}%, before fees`];
-    if (js.closed >= 5 && js.winRate != null) {
-      const w = js.winRate / 100, evPlan = w * T.r - (1 - w), evHist = w * (aw ?? 0) + (1 - w) * (al ?? 0);
-      why.push(`Your journal: ${js.closed} closed trades, win rate ${pct(js.winRate, 0)}, average win ${aw != null ? aw.toFixed(2) + 'R' : '–'}, average loss ${al != null ? al.toFixed(2) + 'R' : '–'}`,
-        `Expected value at this target = ${w.toFixed(2)} × ${T.r.toFixed(2)} − ${(1 - w).toFixed(2)} × 1 = ${evPlan.toFixed(2)}R, about ${fu(evPlan * p.riskActual)} USDT on ${fu(p.riskActual)} risk`,
-        `On your actual average win and loss instead: ${evHist.toFixed(2)}R per trade`, 'Rule: passes when your recorded win rate is above the break-even rate for this target.');
-      add(js.winRate > be ? 'pass' : 'warn', 'Target against your own record', `Needs ${be.toFixed(0)}% wins; your journal shows ${pct(js.winRate, 0)}. Expected value ${fsign(evPlan, 2)}R.`, why);
-    } else {
-      why.push(`Your journal has ${js.closed} closed trade${js.closed === 1 ? '' : 's'}. At 5 or more, this check compares the break-even rate with your own win rate and works out expected value.`);
-      add('info', 'Target against your own record', `This target needs ${be.toFixed(0)}% of trades to win to break even.`, why);
-    }
+  // 7 costs
+  {
+    const n0 = N || PC.netTrade({ side: S.side, entry: E, stop: Sx, target: E, fee: p.inputs.fee, fund: 0 }), fd = T?.fd, sh = (n0.feesLoss + n0.fund) / n0.d;
+    add(sh <= 0.1 ? 'pass' : sh <= 0.25 ? 'warn' : 'fail', 'Costs against your stop', `Fees${n0.fund ? ' and funding' : ''} add ${(sh * 100).toFixed(0)}% to the price risk.${fd && fd.signed > 0 ? ` You'd also receive about ${fu(fd.signed * p.qty)} USDT funding, not counted.` : ''}`,
+      [`Fees if stopped: ${pct(p.inputs.fee * 100, 3)} × (entry ${f(E)} + stop ${f(Sx)}) = ${f(n0.feesLoss)} per coin, ${fu(n0.feesLoss * p.qty)} USDT on your size`,
+       fd ? `Funding: ${fd.v} ${pct(fd.rate * 100, 4)} every ${fd.intervalH}h, ${+fd.n.toFixed(2)} payment${fd.n === 1 ? '' : 's'} inside your ${o.hold}h hold = ${fsign(fd.signed * p.qty)} USDT for a ${S.side}, read ${fT(readAt)}` : 'Funding: no venue answered, so it is left out.',
+       'Funding you would pay counts as a cost. Funding you would receive counts as zero, because the rate can flip.', `(${f(n0.feesLoss)} + ${f(n0.fund)}) ÷ stop distance ${f(n0.d)} = ${(sh * 100).toFixed(1)}%`,
+       'Rule: up to 10% passes, 10 to 25% is a caution, above 25% fails. This share is what a trade with no edge loses on average, whatever the target.', 'Slippage is not included. Stops fill at market, so a fast move can cost more.']);
   }
-  // 6 funding over hold
-  const fv = data.Bybit?.ok ? ['Bybit', data.Bybit.d] : VENUES.filter(v => data[v]?.ok).map(v => [v, data[v].d])[0];
-  if (fv) {
-    const [vn, x] = fv, cost = PC.carry(S.side, p.notional, x.rate, x.intervalH, o.hold), share = -cost / p.riskActual * 100;
-    add(cost >= 0 ? 'pass' : share < 10 ? 'pass' : 'warn', 'Funding over your hold', cost >= 0 ? `You'd receive about ${fu(cost)} USDT over ${o.hold}h.` : `About ${fu(-cost)} USDT over ${o.hold}h, ${pct(share, 1)} of your risk.`,
-      [`${vn} funding ${pct(x.rate * 100, 4)} every ${x.intervalH}h, read ${fT(readAt)}`, `${o.hold}h ÷ ${x.intervalH}h = ${(o.hold / x.intervalH).toFixed(2)} payments × ${fu(p.notional, 0)} notional × rate = ${fsign(cost)} USDT for a ${S.side}`, 'Assumes the rate stays where it is, which it rarely does.', 'Rule: passes when funding costs under 10% of your risk, or pays you.']);
+  // 8 losing run
+  const run = runOf(p, T);
+  if (run) add(run.drop <= 0.2 ? 'pass' : run.drop <= 0.4 ? 'warn' : 'fail', 'Your risk survives a losing run', `${run.bad} losses in a row would take ${pc0(run.drop)} of your account at ${pct(run.share * 100, 1)} a trade.`, [...run.why, 'Rule: a drop up to 20% passes, 20 to 40% is a caution, above 40% fails. A 50% drop needs a 100% gain to get back.']);
+  // 9 own record
+  if (N) {
+    const m = PC.similarTrades(J, N.gross), band = `${(N.gross / 1.5).toFixed(1)}R to ${(N.gross * 1.5).toFixed(1)}R`;
+    const why = [`Break-even win rate after costs = loss ÷ (loss + win) = ${f(N.loss)} ÷ (${f(N.loss)} + ${f(N.win)}) = ${pct(N.breakEven * 100, 1)}`, `Compared only with closed trades whose own target was ${band}: ${m.n} so far. Trades need a target saved in the journal to count.`, 'Why not your overall win rate: a farther target is hit less often, so a win rate earned on near targets would flatter this one.'];
+    if (m.enough) add(m.lo > 0 ? 'pass' : m.hi < 0 ? 'fail' : 'warn', 'Your own record at this distance', `${m.n} similar trades averaged ${fsign(m.mean)}R after costs. ${m.lo > 0 ? 'Ahead by more than luck usually explains.' : m.hi < 0 ? 'Behind by more than luck usually explains.' : 'Still within what luck alone can do.'}`,
+      [...why, `Average result ${fsign(m.mean)}R after fees, likely range ${fsign(m.lo)}R to ${fsign(m.hi)}R (average ± 1.96 standard errors)`, `Win rate ${pc0(m.win)}, likely range ${pc0(m.winLo)} to ${pc0(m.winHi)}`, 'Rule: passes when the whole range is above zero, fails when it is all below, caution in between.']);
+    else add('info', 'Your own record at this distance', `Needs ${pc0(N.breakEven)} wins to break even. You have ${m.n} similar closed trade${m.n === 1 ? '' : 's'}; ${m.need} are needed before your record says much.`, [...why, `At ${m.need} trades this check starts to show your average result and how far luck could move it.`]);
   }
-  // 7 risk size
-  if (p.inputs.acct > 0) {
-    const rp = p.riskActual / p.inputs.acct * 100;
-    add(rp <= 2 ? 'pass' : rp <= 5 ? 'warn' : 'fail', 'Risk against account', `${pct(rp, 1)} of your account at risk to the stop.`,
-      [`${fu(p.riskActual)} risk ÷ ${fu(p.inputs.acct, 0)} account = ${pct(rp, 2)}`, `Fees add about ${fu(p.lossAtStop - p.riskActual)} if stopped out`, 'Rule: up to 2% passes, 2 to 5% is a caution, above 5% fails. The 1 to 2% line is a common guideline; set your own risk above.']);
-  }
-  // 8 data age
-  const age = (Date.now() - (candles.at || 0)) / 6e4;
-  add(snapAt ? 'warn' : age < 5 ? 'pass' : 'warn', 'Data is fresh', snapAt ? `Saved snapshot from ${fT(snapAt)}, not live.` : `Candles from ${candles.src}, read ${Math.max(0, Math.round(age))} min ago.`,
-    [`Prices: ${VENUES.filter(v => data[v]?.ok).join(', ') || 'none'}`, `Candles: ${candles.src}${candles.src !== 'Bybit' ? " (Bybit's candles didn't load here)" : ''}`, 'Rule: passes when read in the last 5 minutes. The page refreshes every minute while open.']);
+  // 10 price and data
+  const age = (Date.now() - (candles.at || 0)) / 6e4, mk = markOf()?.px, gone = mk ? (dir > 0 ? mk <= Sx : mk >= Sx) : false, drift = mk && o.atrV ? Math.abs(mk - E) / o.atrV : 0;
+  const now = N && mk && !gone && dir * (T.px - mk) > 0 ? PC.netTrade({ ...T.base, entry: mk, target: T.px }) : null;
+  add(gone ? 'fail' : snapAt || age >= 5 || drift > 0.5 ? 'warn' : 'pass', 'Entry and data are current', gone ? `Price is ${f(mk)}, already past your stop.` : (snapAt ? `Saved snapshot from ${fT(snapAt)}, not live.` : `Candles from ${candles.src}, read ${Math.max(0, Math.round(age))} min ago.`) + (drift > 0.5 ? ` Price is ${f(mk)}, away from your entry.${now ? ` Entered there, the same stop and target pay ${now.win > 0 ? now.rr.toFixed(2) + ' to 1' : 'nothing'} after costs.` : ''}` : ''),
+    [`Prices: ${VENUES.filter(v => data[v]?.ok).join(', ') || 'none'}`, `Candles: ${candles.src}${candles.src !== 'Bybit' ? " (Bybit's candles didn't load here)" : ''}`, mk ? `Mark ${f(mk)} against entry ${f(E)}: ${drift.toFixed(2)} ${tfn} ATR apart` : '', 'Rule: passes when read in the last 5 minutes with price within half an ATR of your entry. Fails when price is already past your stop. The page refreshes every minute while open; your entry stays as typed.'].filter(Boolean));
   const n = k => out.filter(x => x.st === k).length;
   $('chkSum').textContent = `${n('pass')} pass, ${n('warn')} caution, ${n('fail')} fail${n('info') ? `, ${n('info')} for information` : ''}.`;
   const icon = { pass: '✓', warn: '!', fail: '✕', info: 'i' };
-  $('checks').innerHTML = out.map(c => `<div class="chk"><div class="ic ${c.st}" aria-label="${c.st}">${icon[c.st]}</div><div><div class="ct">${esc(c.title)}</div><div class="cd">${esc(c.detail)}</div></div><details><summary>How this was worked out</summary><ol>${c.why.map(w => `<li>${esc(w)}</li>`).join('')}</ol></details></div>`).join('');
+  setHtml('checks', out.map(c => `<div class="chk"><div class="ic ${c.st}" aria-label="${c.st}">${icon[c.st]}</div><div><div class="ct">${esc(c.title)}</div><div class="cd">${esc(c.detail)}</div></div>${how(c.title, c.why)}</div>`).join(''));
 }
+// ---------- asymmetry card ----------
+const hrs = h => h < 1.5 ? `${Math.round(h * 60)} minutes` : h < 48 ? `${Math.round(h)} hours` : `${(h / 24).toFixed(h < 240 ? 1 : 0)} days`;
+function netWhy(T, p, f) {
+  const N = T.net, fee = pct(p.inputs.fee * 100, 3), E = p.inputs.e;
+  return [`Loss per coin = |${f(E)} − ${f(p.inputs.st)}| ${f(N.d)} + fees ${fee} × (entry + stop) ${f(N.feesLoss)} + funding ${f(N.fund)} = ${f(N.loss)}`,
+    `Win per coin = |${f(T.px)} − ${f(E)}| ${f(N.g)} − fees ${fee} × (entry + exit) ${f(N.feesWin)} − funding ${f(N.fund)} = ${f(N.win)}`,
+    `After costs: ${f(N.win)} ÷ ${f(N.loss)} = ${N.rr.toFixed(2)} to 1. Before costs: ${f(N.g)} ÷ ${f(N.d)} = ${N.gross.toFixed(2)}R`,
+    `On ${fp(p.qty, qtyDp())} ${info(S.sym).base}: win ${fu(T.winUsd)} USDT, lose ${fu(T.lossUsd)} USDT`];
+}
+const RUN_N = 50;
+function runOf(p, T) {
+  if (!T?.net || !(p.inputs.acct > 0)) return null;
+  const m = PC.similarTrades(J, T.net.gross), own = m.enough && m.win > 0 && m.win < 1, w = own ? m.win : T.net.breakEven; if (!(w > 0 && w < 1)) return null;
+  const mid = PC.longestRun(w, RUN_N, 0.5), bad = Math.max(1, PC.longestRun(w, RUN_N, 0.1)), compound = S.riskUnit === 'pct', share = p.lossAtStop / p.inputs.acct, drop = PC.runDrop(share, bad, compound), safe = PC.riskForDrop(0.2, bad, compound);
+  const odds = Math.round(1 / PC.runChance(w, bad, RUN_N));
+  return { w, own, mid, bad, odds, share, drop, safe, compound, why: [
+    `Win rate used: ${pct(w * 100, 1)}, ${own ? `your own on ${m.n} similar trades` : 'the break-even rate for this target, so a trader who only just covers costs'}`,
+    `Over ${RUN_N} trades at that rate: a run of ${mid} or more losses is about as likely as not (${pc0(PC.runChance(w, mid, RUN_N))}), and a run of ${bad} or more happens about 1 time in ${odds}`,
+    `Loss at the stop ${fu(p.lossAtStop)} ÷ account ${fu(p.inputs.acct, 0)} = ${pct(share * 100, 2)} a trade`,
+    compound ? `Drop after ${bad} losses, risk shrinking with the account = 1 − (1 − ${share.toFixed(4)})^${bad} = ${pc0(drop)}` : `Drop after ${bad} losses at the same USDT risk = ${bad} × ${pct(share * 100, 2)} = ${pc0(drop)}${share * bad > 1 ? ' (capped at the whole account)' : ''}`,
+    `To keep that run to a 20% drop, risk about ${pct(safe * 100, 1)} a trade, ${fu(safe * p.inputs.acct)} USDT`, 'Assumes each trade is independent. Several coins moving together count as one bigger trade.'] };
+}
+function renderAsym(p, T, o) {
+  const show = (t, x, c) => { $('asTitle').textContent = t; $('asText').textContent = x; $('asTitle').className = c || ''; };
+  const off = () => { $('asBody').hidden = true; };
+  const k = minRr();
+  if (p.errors?.length) { off(); return show('Is it asymmetric?', num($('stop').value) > 0 ? p.errors[0] : `Set a stop, or tap Use on a stop zone below. This card then shows what you'd win against what you'd lose after fees and funding, and whether that beats ${k} to 1.`); }
+  if (!o) { off(); return show('Is it asymmetric?', "Candles didn't load, so this can't be checked right now."); }
+  const f = o.f;
+  if (T?.wrong) { off(); return show('Target is on the wrong side', `A ${S.side} from ${f(p.inputs.e)} can't win at ${f(T.px)}. Change the target or the side.`, 'neg'); }
+  if (!T) { off(); return show('Not asymmetric after costs', `No price pays ${k} to 1 on this short with this stop.`, 'neg'); }
+  $('asBody').hidden = false;
+  const N = T.net, rc = PC.reach(N.g, o.atrs.D, o.hold), ok = N.rr >= k - 0.005, at = f(T.px);
+  if (p.beforeStop) show('The loss is not defined', `Liquidation at ${f(p.liq)} comes before your stop, so you could lose the whole margin instead of ${fu(T.lossUsd)} USDT. Fix that before looking at the reward.`, 'neg');
+  else if (!T.custom) show(`${k} to 1 starts at ${at}`, `With this stop, price has to move ${pct(N.g / p.inputs.e * 100)} before a win pays ${k} times a loss after costs.${rc ? rc.st === 'pass' ? ` That is a normal run in ${o.hold}h.` : rc.st === 'warn' ? ` That is a stretch in ${o.hold}h.` : ` That is more than the whole range expected in ${o.hold}h.` : ''}`, '');
+  else if (!ok) show('Not asymmetric after costs', N.win > 0 ? `You risk ${fu(T.lossUsd)} USDT to make ${fu(T.winUsd)}: ${N.rr.toFixed(2)} to 1, below your minimum of ${k}. It would need a target of ${f(PC.targetForNet(T.base, k) ?? NaN)}.` : 'Fees and funding eat the whole gain at this target.', 'neg');
+  else if (rc?.st === 'fail') show('Asymmetric only on paper', `It pays ${N.rr.toFixed(2)} to 1 after costs, but the target is beyond the whole range expected in ${o.hold}h. A run that far is normal over about ${hrs(rc.typicalHold)}.`, 'warnc');
+  else if (o.noise != null && o.noise < 0.995) show('Asymmetric, but on a tight stop', `It pays ${N.rr.toFixed(2)} to 1 after costs because the stop is close: ${o.noise.toFixed(2)} ${o.tfn} ATR, inside one ordinary candle. Normal movement can take it out before the idea has a chance.`, 'warnc');
+  else show('Asymmetric after costs', `You risk ${fu(T.lossUsd)} USDT to make ${fu(T.winUsd)}: ${N.rr.toFixed(2)} to 1.${rc?.st === 'warn' ? ` The target is a stretch in ${o.hold}h.` : ''} That describes the payoff, not the odds of winning.`, 'pos');
+  const sd = rc?.sd, od = sd ? PC.twoBarrier(N.g, N.d, sd) : null, edge = (N.breakEven - N.chance) * 100;
+  $('asKpis').innerHTML = [['After costs', N.win > 0 ? `${N.rr.toFixed(2)} to 1` : 'a loss', `${N.gross.toFixed(2)}R before costs`], ['Win or lose', `<span class="pos">+${fu(T.winUsd, 0)}</span> / <span class="neg">−${fu(T.lossUsd, 0)}</span>`, 'USDT, fees and funding in'],
+    ['Wins needed', pc0(N.breakEven), 'to break even'], ['Wins by chance', pc0(N.chance), `so your read must add ${edge.toFixed(1)} points`]].map(([a, b, c]) => `<div class="kpi"><small>${a}</small><div class="big">${b}</div><small>${c}</small></div>`).join('');
+  $('asOdds').innerHTML = od ? `<p class="note" style="margin:14px 0 6px">If price moved at random for ${o.hold}h, what comes first?</p><div class="odds" role="img" aria-label="Target ${pc0(od.target)}, stop ${pc0(od.stop)}, neither ${pc0(od.neither)}">${[['pos', od.target], ['neg', od.stop], ['soft', od.neither]].map(([c, v]) => v > 0.004 ? `<i class="${c}" style="flex:${v.toFixed(4)} 1 0"></i>` : '').join('')}</div><div class="legend note"><span><i style="background:var(--pos)"></i>Target ${pc0(od.target)}</span><span><i style="background:var(--neg)"></i>Stop ${pc0(od.stop)}</span><span><i style="background:var(--soft)"></i>Neither yet ${pc0(od.neither)}</span></div>` : '';
+  setHtml('asWhy', how('asym', [...netWhy(T, p, f),
+    `Wins needed = loss ÷ (loss + win) = ${pct(N.breakEven * 100, 1)}`, `Wins by chance = stop distance ÷ (stop distance + target distance) = ${f(N.d)} ÷ ${f(N.d + N.g)} = ${pct(N.chance * 100, 1)}: how often a price with no direction reaches the target first, given unlimited time`,
+    od ? `The bar adds the time limit: a random walk whose average range over ${o.hold}h is ${f(rc.range)} (daily ATR ${f(o.atrs.D)} × √(${o.hold} ÷ 24)), stopped at whichever level it meets first` : 'Daily candles are too short to add a time limit.',
+    `Fee ${pct(p.inputs.fee * 100, 3)} each way at the actual exit price${T.fd ? `; funding from ${T.fd.v}, read ${fT(readAt)}` : ''}; candles from ${candles.src}, read ${fT(candles.at)}`, 'Limits: no slippage, and markets trend and gap more than a random walk. This is a yardstick for your setup, not a forecast.']));
+  // does a farther target help?
+  const E = p.inputs.e, rows = [...new Set([1, 2, 3, 5, 8, k])].sort((a, b) => a - b).map(m => { const px = PC.targetForNet(T.base, m); if (!px) return null; const n = PC.netTrade({ ...T.base, target: px }), b = sd ? PC.twoBarrier(n.g, n.d, sd) : null; return { m, px, n, b, ev: n.chance * n.win - (1 - n.chance) * n.loss }; }).filter(Boolean);
+  const evU = -rows[0].ev * p.qty;
+  const exits = PC.exitPlans({ ...T.base, target: T.px }), run = runOf(p, T);
+  setHtml('asMore', `<details data-k="far"><summary>Does a farther target help? Not by itself</summary>
+    <div class="scroll"><table><thead><tr><th>Pays</th><th>Price</th><th>Needs</th><th>Chance</th><th>In ${o.hold}h</th></tr></thead><tbody>${rows.map(r => `<tr class="${r.m === k ? 'me' : ''}"><td>${r.m} to 1</td><td>${f(r.px)}</td><td>${pc0(r.n.breakEven)}</td><td>${pc0(r.n.chance)}</td><td>${r.b ? pc0(r.b.target) : '–'}</td></tr>`).join('')}</tbody></table></div>
+    <p class="note" style="margin-top:8px">Needs is the win rate that breaks even after costs. Chance is how often a price with no direction gets there before your stop, first with unlimited time, then within ${o.hold}h. The farther the target, the less often it hits, and the two cancel out: on every row, chance alone loses about ${fu(evU)} USDT a trade, which is the costs. A big multiple only pays when your read of the market is right often enough.</p></details>
+  ${run ? `<details data-k="run"><summary>Losing runs: plan for ${run.bad} in a row</summary><p>At a ${pc0(run.w)} win rate, ${RUN_N} trades usually include ${run.mid} straight losses, and about 1 time in ${run.odds} there are ${run.bad} in a row. At ${pct(run.share * 100, 1)} a trade, ${run.bad} losses take <b class="${run.drop > 0.4 ? 'neg' : run.drop > 0.2 ? 'warnc' : 'pos'}">${pc0(run.drop)}</b> of your account.${run.drop > 0.2 ? ` Risking about ${fu(run.safe * p.inputs.acct, 0)} USDT (${pct(run.safe * 100, 1)}) keeps it to 20%.` : ''}</p>${how('runwhy', run.why)}</details>` : ''}
+  ${exits ? `<details data-k="exit"><summary>All at the target, or part off early?</summary>
+    <div class="scroll"><table class="wrap1"><thead><tr><th>Exit</th><th>Best case</th><th>Full loss</th><th>In profit</th></tr></thead><tbody>${exits.map(x => `<tr class="${x.key === 'all' ? 'me' : ''}"><td>${x.label}</td><td class="${x.bestRr >= k - 0.005 ? 'pos' : ''}">${x.bestRr.toFixed(2)} to 1</td><td>${pc0(x.pFull)}</td><td>${pc0(x.pWin)}</td></tr>`).join('')}</tbody></table></div>
+    <p class="note" style="margin-top:8px">Full loss and In profit are how often each happens if price moves at random with no time limit. Taking half off at 1R cuts full losses from ${pc0(exits[0].pFull)} to 50%, but caps the best case at ${exits[1].bestRr.toFixed(2)} to 1${exits[0].bestRr >= k - 0.005 && exits[1].bestRr < k ? `, below your minimum of ${k}` : ''}. By chance all three lose the same ${fu(-exits[0].ev * p.qty)} USDT a trade on average, so this is a choice between a smoother ride and keeping the big win.</p>
+    ${how('exitwhy', [`1R is ${f(E + (S.side === 'long' ? 1 : -1) * N.d)}, the same distance from entry as your stop. Target: ${at}`, ...exits.map(x => `${x.label}: ` + x.outs.map(y => `${y.n} ${pc0(y.p)} → ${fsign(y.v * p.qty)} USDT`).join('; ')), 'Chances: from any point, a price with no direction reaches the upper level first with odds of distance to the lower ÷ distance between the two.', 'If your targets usually hit once 1R is reached, holding all of it earns more. If price often turns back after 1R, part off early does. Your journal will show which one is you.'])}</details>` : ''}`);
+}
+const renderMin = () => { const k = minRr(); $('minNote').textContent = `At ${k} to 1 after costs you break even winning ${pc0(1 / (1 + k))} of the time.`; };
 function drawCandles(c, mk, lv, price, d) {
-  const svg = $('candles'), W = svg.clientWidth || 640, H = svg.clientHeight || 260, m = { l: 6, r: 70, t: 10, b: 18 };
+  const svg = $('candles'), W = svg.clientWidth || 640, H = svg.clientHeight || 260, longest = Math.max(...[mk.E, mk.S, mk.T, mk.L].filter(v => v > 0).map(v => fp(v, d).length), 7), m = { l: 6, r: 14 + 6.4 * (longest + 8), t: 10, b: 18 };   // room for 'Target ↑ 50,900.0'
   if (!c.length) { svg.innerHTML = ''; return; }
   let lo = Math.min(...c.map(x => x.l)), hi = Math.max(...c.map(x => x.h));
-  for (const v of [mk.E, mk.S, mk.T]) if (v > 0) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  const span = hi - lo;                          // a target far outside the candles gets an arrow instead of squashing the chart
+  for (const v of [mk.E, mk.S, mk.T]) if (v > 0 && (v !== mk.T || (v < hi + span && v > lo - span))) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
   const pad = (hi - lo) * 0.06; lo -= pad; hi += pad;
   const Y = v => m.t + (hi - v) / (hi - lo) * (H - m.t - m.b), bw = (W - m.l - m.r) / c.length;
   let g = '';
@@ -494,7 +598,7 @@ function drawCandles(c, mk, lv, price, d) {
   const mark = (v, label, col, dash) => { if (!(v > 0)) return; const y = Y(v), inR = v >= lo && v <= hi, yy = inR ? y : (v < lo ? H - m.b : m.t);
     if (inR) g += `<line x1="${m.l}" x2="${W - m.r}" y1="${y}" y2="${y}" stroke="${col}" stroke-width="1.6" ${dash ? 'stroke-dasharray="6 4"' : ''}/>`;
     tag.push([yy, `${label}${inR ? '' : v < lo ? ' ↓' : ' ↑'} ${fp(v, d)}`, col]); };
-  mark(mk.T, 'Target', 'var(--pos)'); mark(mk.E, 'Entry', 'var(--ink)'); mark(mk.S, 'Stop', 'var(--warn)'); mark(mk.L, 'Liq', 'var(--neg)', true);
+  mark(mk.T, mk.tName || 'Target', 'var(--pos)'); mark(mk.E, 'Entry', 'var(--ink)'); mark(mk.S, 'Stop', 'var(--warn)'); mark(mk.L, 'Liq', 'var(--neg)', true);
   tag.sort((a, b) => a[0] - b[0]); for (let k = 1; k < tag.length; k++) if (tag[k][0] - tag[k - 1][0] < 13) tag[k][0] = tag[k - 1][0] + 13;
   for (const [y, t, col] of tag) g += `<text x="${W - m.r + 4}" y="${y + 4}" style="fill:${col};font-weight:600">${esc(t)}</text>`;
   svg.innerHTML = g;
@@ -507,23 +611,23 @@ const saveJ = () => store.set('pc-journal-v1', J);
 const nowLocal = () => { const d = new Date(Date.now() - new Date().getTimezoneOffset() * 6e4); return d.toISOString().slice(0, 16); };
 function fillForm(t) {
   $('jDate').value = t.date || nowLocal(); $('jSym').value = t.sym || S.sym; $('jSide').value = t.side || 'long';
-  for (const [k, id] of [['entry', 'jEntry'], ['stop', 'jStop'], ['exit', 'jExit'], ['qty', 'jQty'], ['fees', 'jFees']]) $(id).value = t[k] ?? '';
+  for (const [k, id] of [['entry', 'jEntry'], ['stop', 'jStop'], ['target', 'jTarget'], ['exit', 'jExit'], ['qty', 'jQty'], ['fees', 'jFees']]) $(id).value = t[k] ?? '';
   $('jTags').value = (t.tags || []).join(', '); $('jWhy').value = t.why || '';
 }
 function readForm() {
   return { date: $('jDate').value || nowLocal(), sym: $('jSym').value.trim().toUpperCase(), side: $('jSide').value,
-    entry: num($('jEntry').value), stop: num($('jStop').value), exit: num($('jExit').value), qty: num($('jQty').value), fees: num($('jFees').value) ?? 0,
+    entry: num($('jEntry').value), stop: num($('jStop').value), target: num($('jTarget').value), exit: num($('jExit').value), qty: num($('jQty').value), fees: num($('jFees').value) ?? 0,
     tags: $('jTags').value.split(',').map(s => s.trim()).filter(Boolean), why: $('jWhy').value.trim() };
 }
 function renderJournal() {
   const s = PC.journalStats(J);
   $('jStats').innerHTML = [
     ['Trades', `${s.closed}`, `${s.open} open`], ['Win rate', s.winRate == null ? '–' : pct(s.winRate, 0), 'closed trades'],
-    ['Average R', s.avgR == null ? '–' : fsign(s.avgR, 2) + 'R', s.bestR != null ? `best ${fsign(s.bestR, 1)}R, worst ${fsign(s.worstR, 1)}R` : ''],
+    ['Average R, after costs', s.avgR == null ? '–' : fsign(s.avgR, 2) + 'R', s.bestR != null ? `best ${fsign(s.bestR, 1)}R, worst ${fsign(s.worstR, 1)}R` : ''],
     ['Total P&L', `<span class="${s.pnl >= 0 ? 'pos' : 'neg'}">${fsign(s.pnl)}</span>`, s.profitFactor == null ? 'USDT' : `profit factor ${fin(s.profitFactor) ? s.profitFactor.toFixed(2) : '∞'}`]
   ].map(([k, v, x]) => `<div class="kpi"><small>${k}</small><div class="big">${v}</div><small>${esc(x)}</small></div>`).join('');
   const closed = J.map(t => ({ t, s: PC.tradeStats(t) })).filter(x => !x.s.open).sort((a, b) => a.t.date.localeCompare(b.t.date));
-  let c = 0; const cum = [0, ...closed.map(x => (c += x.s.pnl))];
+  let c = 0; const cum = [0, ...closed.map(x => (c += x.s.pnl || 0))];
   $('jCurve').innerHTML = cum.length > 2 ? spark(cum, true).replace(/^<svg[^>]*>|<\/svg>$/g, '') : '';
   $('jCurve').setAttribute('viewBox', '0 0 300 46'); $('jCurve').setAttribute('preserveAspectRatio', 'none');
   $('jCurve').style.display = cum.length > 2 ? '' : 'none';
@@ -531,24 +635,24 @@ function renderJournal() {
   $('jList').innerHTML = list.length ? list.map(t => {
     const r = PC.tradeStats(t);
     return `<div class="trade"><div class="t1">${esc(t.sym)} <span class="${t.side === 'long' ? 'pos' : 'neg'}">${t.side}</span> · ${esc(t.date.replace('T', ' '))}</div>
-      <div class="${r.open ? 'soft' : r.pnl >= 0 ? 'pos' : 'neg'}">${r.open ? 'open' : `${fsign(r.r, 2)}R · ${fsign(r.pnl)}`}</div>
-      <div class="soft">${fu(t.entry, dpN(t.entry))} → ${t.exit ? fu(t.exit, dpN(t.exit)) : '…'} · stop ${fu(t.stop, dpN(t.stop))} · ${t.qty ?? '–'}</div><div class="soft">${esc((t.tags || []).join(', '))}</div>
+      <div class="${r.open ? 'soft' : r.win ? 'pos' : 'neg'}">${r.open ? 'open' : `${fsign(r.rn, 2)}R · ${fsign(r.pnl)}`}</div>
+      <div class="soft">${fu(t.entry, dpN(t.entry))} → ${t.exit ? fu(t.exit, dpN(t.exit)) : '…'} · stop ${fu(t.stop, dpN(t.stop))}${t.target ? ' · target ' + fu(t.target, dpN(t.target)) : ''} · ${t.qty ?? '–'}</div><div class="soft">${esc((t.tags || []).join(', '))}</div>
       ${t.why ? `<div class="why">${esc(t.why)}</div>` : ''}
       <div class="acts"><button data-e="${t.id}" type="button">${r.open ? 'Close or edit' : 'Edit'}</button><button data-d="${t.id}" type="button">Delete</button></div></div>`;
-  }).join('') : '<p class="note">No trades yet. Log one here, or tap "Log this setup" on the Risk tab.</p>';
+  }).join('') : '<p class="note">No trades yet. Log one here, or tap "Log this setup" on the Plan tab.</p>';
   const tags = {};
   for (const x of closed) for (const g of x.t.tags || []) (tags[g] ||= []).push(x.s);
   const tk = Object.keys(tags);
   $('jTagBox').innerHTML = tk.length ? `<h2>By tag</h2><div class="scroll"><table><thead><tr><th>Tag</th><th>Trades</th><th>Win rate</th><th>Avg R</th><th>P&amp;L</th></tr></thead><tbody>${tk.map(g => {
-    const a = tags[g], w = a.filter(s => s.pnl > 0).length, rs = a.map(s => s.r).filter(fin);
-    return `<tr><td>${esc(g)}</td><td>${a.length}</td><td>${pct(w / a.length * 100, 0)}</td><td>${rs.length ? fsign(avg(rs), 2) : '–'}</td><td>${fsign(a.reduce((q, s) => q + s.pnl, 0))}</td></tr>`;
+    const a = tags[g], w = a.filter(s => s.win).length, rs = a.map(s => s.rn).filter(fin);
+    return `<tr><td>${esc(g)}</td><td>${a.length}</td><td>${pct(w / a.length * 100, 0)}</td><td>${rs.length ? fsign(avg(rs), 2) : '–'}</td><td>${fsign(a.reduce((q, s) => q + (s.pnl || 0), 0))}</td></tr>`;
   }).join('')}</tbody></table></div>` : '';
 }
 const dpN = x => !fin(x) ? 2 : x >= 1000 ? 1 : x >= 10 ? 2 : x >= 1 ? 4 : 6;
-const CSV_COLS = ['date', 'symbol', 'side', 'entry', 'stop', 'exit', 'qty', 'fees', 'r', 'pnl', 'tags', 'reason'];
+const CSV_COLS = ['date', 'symbol', 'side', 'entry', 'stop', 'exit', 'qty', 'fees', 'r', 'pnl', 'tags', 'reason', 'target', 'r_after_costs'];
 function toCSV() {
   const q = v => { const s = String(v ?? ''); return /[",\n\r]/.test(s) || /^[=+\-@]/.test(s) && isNaN(+s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  return [CSV_COLS.join(','), ...J.map(t => { const r = PC.tradeStats(t); return [t.date, t.sym, t.side, t.entry, t.stop, t.exit ?? '', t.qty, t.fees, r.r == null ? '' : r.r.toFixed(3), r.pnl == null ? '' : r.pnl.toFixed(2), (t.tags || []).join('; '), t.why].map(q).join(','); })].join('\n');
+  return [CSV_COLS.join(','), ...J.map(t => { const r = PC.tradeStats(t); return [t.date, t.sym, t.side, t.entry, t.stop, t.exit ?? '', t.qty, t.fees, r.r == null ? '' : r.r.toFixed(3), r.pnl == null ? '' : r.pnl.toFixed(2), (t.tags || []).join('; '), t.why, t.target ?? '', r.rn == null ? '' : r.rn.toFixed(3)].map(q).join(','); })].join('\n');
 }
 function parseCSV(text) {
   const rows = []; let row = [], f = '', q = false;
@@ -565,7 +669,7 @@ function parseCSV(text) {
 
 // ---------- events ----------
 function bind() {
-  $('symIn').value = S.sym; $('risk').value = S.risk; $('account').value = S.account; $('fee').value = S.fee; $('hold').value = S.hold; $('lev').value = defaultLev(S.sym);
+  $('symIn').value = S.sym; $('risk').value = S.risk; $('account').value = S.account; $('fee').value = S.fee; $('hold').value = S.hold; $('minRr').value = S.minRr; $('lev').value = defaultLev(S.sym); renderMin();
   $('symIn').addEventListener('change', e => setSym(e.target.value));
   $('symIn').addEventListener('keydown', e => { if (e.key === 'Enter') { e.target.blur(); setSym(e.target.value); } });
   $('quick').addEventListener('click', e => {
@@ -577,8 +681,8 @@ function bind() {
   $('modeSeg').addEventListener('click', e => { const v = e.target.dataset.v; if (v) { S.mode = v; save(); renderRisk(); } });
   $('riskUnit').onclick = () => { S.riskUnit = S.riskUnit === 'pct' ? 'usdt' : 'pct'; $('risk').value = S.riskUnit === 'pct' ? '1' : '100'; S.risk = $('risk').value; save(); renderRisk(); renderCarry(); };
   $('useMark').onclick = () => { const m = markOf(); if (m) { $('entry').value = m.px.toFixed(dp(m.px)); renderRisk(); renderCarry(); } };
-  for (const id of ['entry', 'stop', 'risk', 'account', 'lev', 'fee', 'mmrOv', 'dedOv', 'target', 'hold']) $(id).addEventListener('input', () => {
-    if (id === 'risk') S.risk = $('risk').value; if (id === 'account') S.account = $('account').value; if (id === 'fee') S.fee = $('fee').value; if (id === 'hold') S.hold = $('hold').value;
+  for (const id of ['entry', 'stop', 'risk', 'account', 'lev', 'fee', 'mmrOv', 'dedOv', 'target', 'hold', 'minRr']) $(id).addEventListener('input', () => {
+    if (id === 'risk') S.risk = $('risk').value; if (id === 'account') S.account = $('account').value; if (id === 'fee') S.fee = $('fee').value; if (id === 'hold') S.hold = $('hold').value; if (id === 'minRr') { S.minRr = $('minRr').value; renderMin(); }
     if (id === 'lev' && num($('lev').value)) S.lev[S.sym] = num($('lev').value);
     save(); renderRisk(); renderCarry();
   });
@@ -589,12 +693,11 @@ function bind() {
     const px = +b.dataset.px, dd = dp(px);
     $(b.dataset.use === 'stop' ? 'stop' : 'target').value = px.toFixed(dd);
     renderRisk(); renderCarry();
-    b.textContent = 'Set'; setTimeout(() => { b.textContent = 'Use'; }, 1200);
   });
   document.querySelector('nav').addEventListener('click', e => { const t = e.target.dataset.t; if (t) showTab(t); });
   $('toJournal').onclick = () => {
-    const p = currentPlan(); if (p.errors.length) return;
-    editId = null; fillForm({ sym: S.sym, side: S.side, entry: p.inputs.e, stop: p.inputs.st, qty: +p.qty.toFixed(qtyDp()) });
+    const p = currentPlan(), tg = targetOf(p); if (p.errors.length) return;
+    editId = null; fillForm({ sym: S.sym, side: S.side, entry: p.inputs.e, stop: p.inputs.st, target: tg?.custom && !tg.wrong ? tg.px : null, qty: +p.qty.toFixed(qtyDp()) });
     $('jFormTitle').textContent = 'Log a trade'; $('jCancel').hidden = true; showTab('jour'); $('jWhy').focus();
   };
   $('jSave').onclick = () => {
@@ -602,7 +705,7 @@ function bind() {
     if (!t.sym || !(t.entry > 0) || !(t.stop > 0)) { alert('A trade needs a symbol, an entry and a stop.'); return; }
     if (editId) { const k = J.findIndex(x => x.id === editId); if (k >= 0) J[k] = { ...J[k], ...t }; }
     else J.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ...t });
-    saveJ(); editId = null; fillForm({}); $('jFormTitle').textContent = 'Log a trade'; $('jCancel').hidden = true; renderJournal();
+    saveJ(); renderRisk(); editId = null; fillForm({}); $('jFormTitle').textContent = 'Log a trade'; $('jCancel').hidden = true; renderJournal();
   };
   $('jCancel').onclick = () => { editId = null; fillForm({}); $('jFormTitle').textContent = 'Log a trade'; $('jCancel').hidden = true; };
   $('jList').addEventListener('click', e => {
@@ -621,7 +724,7 @@ function bind() {
     const ix = k => h.indexOf(k); let added = 0;
     for (const r of rows) {
       const g = k => ix(k) >= 0 ? r[ix(k)] : '';
-      const t = { date: g('date'), sym: g('symbol').toUpperCase(), side: g('side') === 'short' ? 'short' : 'long', entry: num(g('entry')), stop: num(g('stop')), exit: num(g('exit')), qty: num(g('qty')), fees: num(g('fees')) ?? 0, tags: g('tags').split(/[;,]/).map(s => s.trim()).filter(Boolean), why: g('reason') };
+      const t = { date: g('date'), sym: g('symbol').toUpperCase(), side: g('side') === 'short' ? 'short' : 'long', entry: num(g('entry')), stop: num(g('stop')), target: num(g('target')), exit: num(g('exit')), qty: num(g('qty')), fees: num(g('fees')) ?? 0, tags: g('tags').split(/[;,]/).map(s => s.trim()).filter(Boolean), why: g('reason') };
       if (!t.sym || !(t.entry > 0) || !(t.stop > 0)) continue;
       if (J.some(x => x.date === t.date && x.sym === t.sym && x.entry === t.entry && x.side === t.side)) continue;
       J.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ...t }); added++;
@@ -637,6 +740,11 @@ function showTab(t) {
 }
 
 if (window.ResizeObserver) { const roC = new ResizeObserver(() => { if (candles) renderAnalysis(); }); roC.observe($('candles')); }
-bind(); fillForm({}); showTab(tab); renderJournal(); renderAll(); load(true);
+bind();
+// Inside a Claude preview an update reloads the page: put the setup being typed back.
+const hot = window.claude?.hot, FORM = ['entry', 'stop', 'target'];
+hot?.snapshot?.(() => ({ sym: S.sym, v: FORM.map(i => $(i).value) }));
+hot?.ready?.(d => { if (d?.sym === S.sym && d.v) { FORM.forEach((i, n) => { if (d.v[n]) $(i).value = d.v[n]; }); renderAll(); } });
+fillForm({}); showTab(tab); renderJournal(); renderAll(); load(true);
 window.__pc = { data: () => data, plan: currentPlan, setSym, J: () => J };
 })();

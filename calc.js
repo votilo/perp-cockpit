@@ -51,8 +51,9 @@
     if (side === 'short' && S <= E) { out.errors.push('For a short, the stop has to sit above the entry.'); return out; }
     if (!(p.risk > 0)) { out.errors.push('Enter how much you are willing to lose.'); return out; }
     if (!(L >= 1)) { out.errors.push('Leverage has to be 1x or more.'); return out; }
+    if (p.mode === 'cross' && !(p.account > 0)) { out.errors.push('Cross margin needs your account size.'); return out; }
     const dist = Math.abs(E - S);
-    let Q = p.risk / dist;
+    let Q = p.risk / (dist + fee * (E + S));       // so that the loss at the stop, both fees included, equals the risk you typed
     const raw = Q;
     if (p.qtyStep > 0) Q = floorStep(Q, p.qtyStep);
     if (!(Q > 0)) { out.errors.push('Your risk is too small for the minimum size step at this stop distance.'); return out; }
@@ -80,7 +81,7 @@
       marginPct: p.account > 0 ? im / p.account * 100 : null, effLev: p.account > 0 ? N / p.account : null, tps
     });
     if (beforeStop) out.warnings.push('Liquidation comes before your stop. The stop would never fill.');
-    if (p.mode !== 'cross' && p.account > 0 && im > p.account) out.warnings.push('The margin needed is more than your account size.');
+    if (p.account > 0 && im > p.account) out.warnings.push('The margin needed is more than your account size.');
     if (tier && L > tier.maxLev) out.warnings.push(`Bybit allows at most ${tier.maxLev}x at this position size.`);
     if (p.minQty > 0 && Q < p.minQty) out.warnings.push(`Size is below Bybit's minimum order of ${p.minQty}.`);
     return out;
@@ -95,27 +96,125 @@
   }
   const annualise = (rate, intervalH) => rate * (24 / (intervalH || 8)) * 365 * 100;
 
-  // Journal maths.
+  // ---------- asymmetry after costs ----------
+  // Funding is only charged if you hold through a payment time, so count the payments that fall inside the hold.
+  function fundingCount(now, next, intervalH, hold, continuous) {
+    const ih = intervalH || 8;
+    if (!(hold > 0)) return 0;
+    if (continuous || !(next > 0) || !(now > 0)) return hold / ih;
+    let first = (next - now) / 36e5;
+    if (first < 0) first = ((first % ih) + ih) % ih;
+    return hold < first ? 0 : 1 + Math.floor((hold - first) / ih + 1e-9);
+  }
+  // Funding you would pay per coin over the hold. Funding you would receive counts as zero: the rate can flip.
+  function fundingPerCoin(side, E, rate, n) { return Math.max(0, (side === 'long' ? 1 : -1) * (rate || 0) * (n || 0) * E); }
+  /* One trade per coin, all exits at the fee rate of their own exit price.
+     loss = distance to stop + fees + funding; win = distance to target - fees - funding. */
+  function netTrade(o) {
+    const dir = o.side === 'long' ? 1 : -1, f = o.fee || 0, fund = o.fund || 0, d = Math.abs(o.entry - o.stop), g = dir * (o.target - o.entry);
+    const loss = d + f * (o.entry + o.stop) + fund, win = g - f * (o.entry + o.target) - fund;
+    return { loss, win, gross: g / d, rr: win / loss, breakEven: win > 0 ? loss / (loss + win) : 1, chance: g > 0 ? d / (d + g) : null,
+      feesLoss: f * (o.entry + o.stop), feesWin: f * (o.entry + o.target), fund, d, g };
+  }
+  // The price where win = k x loss after costs.
+  function targetForNet(o, k) {
+    const f = o.fee || 0, fund = o.fund || 0, d = Math.abs(o.entry - o.stop), loss = d + f * (o.entry + o.stop) + fund;
+    const px = o.side === 'long' ? (o.entry * (1 + f) + fund + k * loss) / (1 - f) : (o.entry * (1 - f) - fund - k * loss) / (1 + f);
+    return px > 0 ? px : null;
+  }
+  // Normal distribution, Abramowitz and Stegun 26.2.17 (error under 1e-7).
+  function ncdf(x) {
+    const t = 1 / (1 + 0.2316419 * Math.abs(x)), p = Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI) * t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+    return x >= 0 ? 1 - p : p;
+  }
+  const RANGE_SD = Math.sqrt(8 / Math.PI);        // a random walk's average high-to-low range is 1.596 standard deviations
+  /* Reach: how far a target is against the high-to-low range expected over the hold (daily ATR x sqrt(hold / 24)). */
+  function reach(dist, atrD, hold) {
+    if (!(atrD > 0) || !(hold > 0)) return null;
+    const range = atrD * Math.sqrt(hold / 24), sd = range / RANGE_SD, ratio = dist / range;
+    return { range, sd, ratio, touch: Math.min(1, 2 * (1 - ncdf(dist / sd))), typicalHold: 24 * Math.pow(2 * dist / atrD, 2), st: ratio <= 0.5 ? 'pass' : ratio <= 1 ? 'warn' : 'fail' };
+  }
+  /* A price that moves at random from entry, target up away, stop down away, sd = standard deviation over the hold.
+     Returns the chance that target comes first, that the stop comes first, and that neither is hit in time. */
+  function twoBarrier(up, down, sd) {
+    const L = up + down, y = down / L;
+    if (!(sd > 0)) return { target: 0, stop: 0, neither: 1 };
+    const one = x => Math.min(1, 2 * (1 - ncdf(x / sd)));                       // chance of touching a single level in time
+    if (up > 8 * sd) { const b = one(down); return { target: 0, stop: b, neither: 1 - b }; }
+    if (down > 8 * sd) { const a = one(up); return { target: a, stop: 0, neither: 1 - a }; }
+    let a = y, b = 1 - y;
+    for (let n = 1; n <= 200; n++) {
+      const e = Math.exp(-n * n * Math.PI * Math.PI * sd * sd / (2 * L * L)); if (e < 1e-12) break;
+      const q = 2 / Math.PI / n * Math.sin(n * Math.PI * y) * e;
+      a += (n % 2 ? -1 : 1) * q; b -= q;
+    }
+    a = Math.min(1, Math.max(0, a)); b = Math.min(1 - a, Math.max(0, b));
+    return { target: a, stop: b, neither: Math.max(0, 1 - a - b) };
+  }
+  // Chance of at least k losses in a row somewhere in n trades, each won with probability p.
+  function runChance(p, k, n) {
+    if (k <= 0) return 1; if (k > n) return 0;
+    let st = new Array(k).fill(0), done = 0; st[0] = 1;
+    for (let i = 0; i < n; i++) {
+      const nx = new Array(k).fill(0);
+      for (let j = 0; j < k; j++) { nx[0] += st[j] * p; if (j + 1 === k) done += st[j] * (1 - p); else nx[j + 1] += st[j] * (1 - p); }
+      st = nx;
+    }
+    return done;
+  }
+  function longestRun(p, n, alpha) { let k = 0; while (k < n && runChance(p, k + 1, n) >= alpha) k++; return k; }
+  // Account drop after k straight losses: compounding when risk is a % of the account, straight addition when it is a fixed amount.
+  const runDrop = (share, k, compound) => compound ? 1 - Math.pow(1 - Math.min(1, share), k) : Math.min(1, share * k);
+  const riskForDrop = (drop, k, compound) => compound ? 1 - Math.pow(1 - drop, 1 / k) : drop / k;
+
+  /* Three ways to exit the same trade, if price moves at random with no time limit. Amounts are per coin, after costs. */
+  function exitPlans(o) {
+    const dir = o.side === 'long' ? 1 : -1, d = Math.abs(o.entry - o.stop), R = dir * (o.target - o.entry) / d;
+    if (!(R >= 1.5)) return null;
+    const w = px => netTrade({ ...o, target: px }).win, T = w(o.target), one = w(o.entry + dir * d), flat = w(o.entry), loss = netTrade(o).loss;
+    const mk = (key, label, outs) => ({ key, label, outs, loss, best: Math.max(...outs.map(x => x.v)), bestRr: Math.max(...outs.map(x => x.v)) / loss,
+      pWin: outs.filter(x => x.v > 0).reduce((s, x) => s + x.p, 0), pFull: outs.filter(x => x.v <= -loss + 1e-9).reduce((s, x) => s + x.p, 0), ev: outs.reduce((s, x) => s + x.p * x.v, 0) });
+    return [
+      mk('all', 'All at the target', [{ p: 1 / (1 + R), v: T, n: 'target' }, { p: R / (1 + R), v: -loss, n: 'stop' }]),
+      mk('half', 'Half off at 1R, stop stays', [{ p: 0.5, v: -loss, n: 'stop' }, { p: 1 / (1 + R), v: (one + T) / 2, n: '1R, then target' }, { p: 0.5 - 1 / (1 + R), v: (one - loss) / 2, n: '1R, then stop' }]),
+      mk('be', 'Half off at 1R, stop to entry', [{ p: 0.5, v: -loss, n: 'stop' }, { p: 0.5 / R, v: (one + T) / 2, n: '1R, then target' }, { p: 0.5 * (1 - 1 / R), v: (one + flat) / 2, n: '1R, then entry' }])
+    ];
+  }
+
+  // Journal maths. r is price only; rn is after the fees and funding you logged.
   function tradeStats(t) {
     const sgn = t.side === 'short' ? -1 : 1;
     const rpu = Math.abs(t.entry - t.stop);
-    if (!(t.exit > 0)) return { open: true, r: null, pnl: null };
-    const move = sgn * (t.exit - t.entry);
-    return { open: false, r: rpu > 0 ? move / rpu : null, pnl: move * (t.qty || 0) - (t.fees || 0) };
+    if (!(t.exit > 0)) return { open: true, r: null, rn: null, pnl: null, win: null };
+    const move = sgn * (t.exit - t.entry), r = rpu > 0 ? move / rpu : null, pnl = t.qty > 0 ? move * t.qty - (t.fees || 0) : null;
+    const rn = pnl != null && rpu > 0 ? pnl / (rpu * t.qty) : r;
+    return { open: false, r, rn, pnl, win: (pnl ?? move) > 0 };
   }
   function journalStats(trades) {
     const closed = trades.map(t => ({ t, s: tradeStats(t) })).filter(x => !x.s.open);
-    const wins = closed.filter(x => x.s.pnl > 0), losses = closed.filter(x => x.s.pnl < 0);
-    const rs = closed.map(x => x.s.r).filter(fin);
-    const gw = wins.reduce((a, x) => a + x.s.pnl, 0), gl = -losses.reduce((a, x) => a + x.s.pnl, 0);
+    const wins = closed.filter(x => x.s.win), losses = closed.filter(x => x.s.pnl < 0);
+    const rs = closed.map(x => x.s.rn).filter(fin);
+    const gw = wins.reduce((a, x) => a + (x.s.pnl || 0), 0), gl = -losses.reduce((a, x) => a + x.s.pnl, 0);
     return {
       total: trades.length, closed: closed.length, open: trades.length - closed.length,
       winRate: closed.length ? wins.length / closed.length * 100 : null,
       avgR: rs.length ? rs.reduce((a, b) => a + b, 0) / rs.length : null,
-      pnl: closed.reduce((a, x) => a + x.s.pnl, 0),
+      pnl: closed.reduce((a, x) => a + (x.s.pnl || 0), 0),
       profitFactor: gl > 0 ? gw / gl : (gw > 0 ? Infinity : null),
       bestR: rs.length ? Math.max(...rs) : null, worstR: rs.length ? Math.min(...rs) : null
     };
+  }
+  /* Closed trades whose own planned target was about as far as this one (within 1.5 times either way, in R).
+     A win rate only means something next to targets of a similar size. */
+  const MIN_SAMPLE = 20;
+  function similarTrades(trades, R) {
+    const planned = t => t.target > 0 && t.entry !== t.stop ? (t.side === 'short' ? -1 : 1) * (t.target - t.entry) / Math.abs(t.entry - t.stop) : null;
+    const x = trades.filter(t => { const k = planned(t); return k > 0 && k >= R / 1.5 - 1e-9 && k <= R * 1.5 + 1e-9; }).map(tradeStats).filter(s => !s.open && fin(s.rn));
+    const n = x.length, out = { n, enough: n >= MIN_SAMPLE, need: MIN_SAMPLE };
+    if (!n) return out;
+    const m = x.reduce((s, y) => s + y.rn, 0) / n, sd = n > 1 ? Math.sqrt(x.reduce((s, y) => s + (y.rn - m) ** 2, 0) / (n - 1)) : 0, se = sd / Math.sqrt(n);
+    const p = x.filter(y => y.win).length / n, z = 1.96, c = (p + z * z / (2 * n)) / (1 + z * z / n), h = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n);
+    return Object.assign(out, { mean: m, lo: m - 1.96 * se, hi: m + 1.96 * se, win: p, winLo: Math.max(0, c - h), winHi: Math.min(1, c + h) });
   }
 
 
@@ -142,7 +241,7 @@
     k = k || 3; const highs = [], lows = [];
     for (let i = k; i < c.length - k; i++) {
       let hi = true, lo = true;
-      for (let j = i - k; j <= i + k; j++) { if (j === i) continue; if (c[j].h >= c[i].h) hi = false; if (c[j].l <= c[i].l) lo = false; }
+      for (let j = i - k; j <= i + k; j++) { if (j === i) continue; if (c[j].h > c[i].h || (j < i && c[j].h === c[i].h)) hi = false; if (c[j].l < c[i].l || (j < i && c[j].l === c[i].l)) lo = false; }
       if (hi) highs.push({ t: c[i].t, px: c[i].h });
       if (lo) lows.push({ t: c[i].t, px: c[i].l });
     }
@@ -155,19 +254,21 @@
   function levels(o) {
     const out = [];
     const add = (px, kind, label, why) => { if (fin(px) && px > 0) out.push({ px, kind, label, why }); };
-    const tfp = (c, name, k, n) => {
+    const tfp = (c, name, k, n, kind = 'swing') => {
       const recent = c.slice(-n); const pv = pivots(recent, k);
-      for (const x of pv.highs) add(x.px, 'swing', `${name} swing high`, { rule: `High above the ${k} candles either side, within the last ${recent.length} closed ${name} candles`, at: x.t });
-      for (const x of pv.lows) add(x.px, 'swing', `${name} swing low`, { rule: `Low below the ${k} candles either side, within the last ${recent.length} closed ${name} candles`, at: x.t });
+      for (const x of pv.highs) add(x.px, kind, `${name} swing high`, { rule: `High above the ${k} candles either side, within the last ${recent.length} closed ${name.toLowerCase()} candles`, at: x.t });
+      for (const x of pv.lows) add(x.px, kind, `${name} swing low`, { rule: `Low below the ${k} candles either side, within the last ${recent.length} closed ${name.toLowerCase()} candles`, at: x.t });
     };
     if (o.c1 && o.c1.length > 10) tfp(o.c1, o.tfName, 3, 120);
     if (o.c4 && o.c4.length > 10 && o.tfName !== '4h') tfp(o.c4, '4h', 3, 120);
+    if (o.day && o.day.length > 5) tfp(o.day, 'Daily', 2, 180, 'swingD');
+    if (o.week && o.week.length > 5) tfp(o.week, 'Weekly', 2, 104, 'swingW');
     if (o.day && o.day.length) { const d = o.day[o.day.length - 1]; add(d.h, 'day', 'Prior day high', { rule: 'High of the last completed UTC day', at: d.t }); add(d.l, 'day', 'Prior day low', { rule: 'Low of the last completed UTC day', at: d.t }); }
     if (o.week && o.week.length) { const w = o.week[o.week.length - 1]; add(w.h, 'week', 'Prior week high', { rule: 'High of the last completed week (Monday 00:00 UTC start)', at: w.t }); add(w.l, 'week', 'Prior week low', { rule: 'Low of the last completed week', at: w.t }); }
     const st = roundStep(o.price), base = Math.floor(o.price / st) * st;
     for (const m of [-1, 0, 1, 2]) add(base + m * st, 'round', 'Round number', { rule: `Nearest multiples of ${+st.toFixed(8)}, a step of one tenth of the price's order of magnitude` });
     // drop near-duplicates: within 0.1 ATR keep the stronger kind
-    const rank = { week: 4, day: 3, swing: 2, round: 1 };
+    const rank = { swingW: 6, week: 5, swingD: 4, day: 3, swing: 2, round: 1 };
     out.sort((a, b) => a.px - b.px);
     const keep = [];
     for (const l of out) {
@@ -179,37 +280,54 @@
     return keep;
   }
 
-  /* analyse(...) -> {atrV, stopZones, targetZones, inWay, checks}. All prices in quote currency. */
+  const MAJOR = { swingW: 1, week: 1, swingD: 1, day: 1 };
+  /* analyse({side, entry, stop, target, atrV, lv, tfName, fmt, when, fee, fund, minRr, atrD, hold})
+     -> {stopZones, targetZones, inWay}. All prices in quote currency; reward to risk is after costs. */
   function analyse(o) {
     const { side, entry: E, stop: S, target: T, atrV, lv } = o;
     const dir = side === 'long' ? 1 : -1;
-    const res = { stopZones: [], targetZones: [], inWay: [], checks: [] };
+    const res = { stopZones: [], targetZones: [], inWay: [] };
     if (!(E > 0) || !fin(atrV)) return res;
-    const tf = o.tfName;
-    // stop zones
+    const tf = o.tfName, fee = o.fee || 0, fund = o.fund || 0, k = o.minRr || 3, base = { side, entry: E, fee, fund };
+    // stop zones, each with what it costs and how far price must run to pay the minimum
+    const stopZ = z => {
+      const d = dir * (E - z.px); if (!(d > 0) || !(z.px > 0)) return;
+      z.noise = d / atrV; z.costR = (fee * (E + z.px) + fund) / d; z.pays = targetForNet({ ...base, stop: z.px }, k);
+      if (z.pays) z.reach = reach(Math.abs(z.pays - E), o.atrD, o.hold);
+      z.why.push(`Costs: fees ${o.fmt(fee * (E + z.px))}${fund ? ` and funding ${o.fmt(fund)}` : ''} per coin ÷ ${o.fmt(d)} to the stop = ${(z.costR * 100).toFixed(0)}% on top of the price risk. A closer stop makes this share bigger.`);
+      if (z.pays) z.why.push(`To pay ${k} to 1 after costs from here, price has to reach ${o.fmt(z.pays)}${z.reach ? `, ${z.reach.ratio.toFixed(2)} of the high-to-low range expected over ${o.hold}h` : ''}.`);
+      res.stopZones.push(z);
+    };
     for (const m of [1, 1.5, 2]) {
       const px = E - dir * m * atrV;
-      res.stopZones.push({ px, label: `${m} ATR`, why: [`${tf} ATR(14) = ${o.fmt(atrV)}`, `entry ${o.fmt(E)} ${dir > 0 ? '−' : '+'} ${m} × ${o.fmt(atrV)} = ${o.fmt(px)}`, `Rule: a stop ${m} average ${tf} ranges away is outside one candle of ordinary movement.`] });
+      stopZ({ px, label: `${m} ATR`, why: [`${tf} ATR(14) = ${o.fmt(atrV)}`, `entry ${o.fmt(E)} ${dir > 0 ? '−' : '+'} ${m} × ${o.fmt(atrV)} = ${o.fmt(px)}`, `Rule: a stop ${m} average ${tf} ranges away is outside one candle of ordinary movement.`] });
     }
     const buf = 0.25 * atrV;
-    const behind = lv.filter(l => (l.kind === 'swing' || l.kind === 'day' || l.kind === 'week') && (dir > 0 ? l.px < E : l.px > E))
-      .sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
+    const behind = lv.filter(l => l.kind !== 'round' && (dir > 0 ? l.px < E : l.px > E)).sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
     for (const l of behind.slice(0, 2)) {
       const px = l.px - dir * buf;
-      res.stopZones.push({ px, label: `${dir > 0 ? 'Below' : 'Above'} ${l.label.toLowerCase()}`, level: l, why: [`${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`, `buffer 0.25 × ${tf} ATR = ${o.fmt(buf)}, so ${o.fmt(l.px)} ${dir > 0 ? '−' : '+'} ${o.fmt(buf)} = ${o.fmt(px)}`, 'Rule: a stop just past a level the market has already turned at, plus a small buffer so a wick to the level itself does not fill it.'] });
+      stopZ({ px, label: `${dir > 0 ? 'Below' : 'Above'} ${l.label.toLowerCase()}`, level: l, why: [`${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`, `buffer 0.25 × ${tf} ATR = ${o.fmt(buf)}, so ${o.fmt(l.px)} ${dir > 0 ? '−' : '+'} ${o.fmt(buf)} = ${o.fmt(px)}`, 'Rule: a stop just past a level the market has already turned at, plus a small buffer so a wick to the level itself does not fill it.'] });
     }
     res.stopZones.sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
-    const risk = S > 0 ? Math.abs(E - S) : null;
-    // target zones: levels ahead of entry
-    const ahead = lv.filter(l => dir > 0 ? l.px > E : l.px < E).sort((a, b) => dir > 0 ? a.px - b.px : b.px - a.px).slice(0, 6);
+    // targets: every level ahead, priced after costs and set against the expected range
+    const ok = S > 0 && dir * (E - S) > 0, risk = ok ? Math.abs(E - S) : null;
+    const ahead = lv.filter(l => dir > 0 ? l.px > E : l.px < E).sort((a, b) => dir > 0 ? a.px - b.px : b.px - a.px);
     for (const l of ahead) {
-      const r = risk ? Math.abs(l.px - E) / risk : null;
-      res.targetZones.push({ px: l.px, label: l.label, r, level: l, why: [`${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`, r != null ? `R = |${o.fmt(l.px)} − ${o.fmt(E)}| ÷ |${o.fmt(E)} − ${o.fmt(S)}| = ${r.toFixed(2)}R` : 'Set a stop to see this level in R.', l.near ? `Merged with ${l.near}, within 0.1 ATR.` : ''].filter(Boolean) });
+      const n = ok ? netTrade({ ...base, stop: S, target: l.px }) : null, q = reach(Math.abs(l.px - E), o.atrD, o.hold);
+      const group = q && q.ratio > 1 ? 'far' : n && n.rr < k ? 'near' : 'pays';
+      res.targetZones.push({ px: l.px, label: l.label, r: n ? n.gross : null, net: n, reach: q, group, major: !!MAJOR[l.kind], level: l, why: [
+        `${l.label} at ${o.fmt(l.px)}${l.why.at ? ' (' + o.when(l.why.at) + ')' : ''}`, `Rule: ${l.why.rule}`,
+        ...(n ? [`Before costs: |${o.fmt(l.px)} − ${o.fmt(E)}| ÷ |${o.fmt(E)} − ${o.fmt(S)}| = ${n.gross.toFixed(2)}R`,
+          `Win per coin: ${o.fmt(n.g)} − fees ${o.fmt(n.feesWin)}${fund ? ` − funding ${o.fmt(fund)}` : ''} = ${o.fmt(n.win)}`,
+          `Loss per coin: ${o.fmt(n.d)} + fees ${o.fmt(n.feesLoss)}${fund ? ` + funding ${o.fmt(fund)}` : ''} = ${o.fmt(n.loss)}`,
+          `After costs: ${o.fmt(n.win)} ÷ ${o.fmt(n.loss)} = ${n.rr.toFixed(2)} to 1. Your minimum is ${k}.`] : ['Set a stop to see what this level pays.']),
+        ...(q ? [`Reach: ${o.fmt(Math.abs(l.px - E))} away ÷ ${o.fmt(q.range)} expected range over ${o.hold}h = ${q.ratio.toFixed(2)}. Up to 0.5 is a normal run, up to 1 is a stretch, above 1 is unlikely in time.`] : []),
+        ...(l.near ? [`Merged with ${l.near}, within 0.1 ATR.`] : [])] });
     }
-    if (T > 0 && risk) res.inWay = ahead.filter(l => dir > 0 ? l.px < T : l.px > T).map(l => ({ ...l, r: Math.abs(l.px - E) / risk }));
+    if (T > 0 && risk) res.inWay = res.targetZones.filter(z => dir > 0 ? z.px < T : z.px > T);
     return res;
   }
 
-  const api = { atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
+  const api = { fundingCount, fundingPerCoin, netTrade, targetForNet, ncdf, reach, twoBarrier, runChance, longestRun, runDrop, riskForDrop, exitPlans, similarTrades, MIN_SAMPLE, atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.PC = api;
 })(typeof window !== 'undefined' ? window : this);

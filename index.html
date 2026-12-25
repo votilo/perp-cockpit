@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Perp cockpit</title>
-<meta name="claude:search" content="A read-only cockpit for planning crypto and stock perpetual futures trades. It sizes a position from entry, stop and risk, estimates the Bybit liquidation price, maps ATR stop zones and key levels from candles, runs a pre-trade checklist that shows how each result was worked out, and keeps a trade journal. Dark teal layout with a bottom tab bar; like a trading calculator and setup planner.">
+<meta name="claude:search" content="A read-only cockpit for planning crypto and stock perpetual futures trades. It sizes a position from entry, stop and risk, estimates the Bybit liquidation price, maps ATR stop zones and key levels from candles, checks whether the reward beats the risk after fees and funding, runs a pre-trade checklist that shows how each result was worked out, and keeps a trade journal. Dark teal layout with a bottom tab bar; like a trading calculator and setup planner.">
 <meta name="description" content="Read-only perpetual futures cockpit: position sizing and Bybit liquidation price, funding carry across venues, positioning, and a trade journal kept in your browser.">
 <meta name="theme-color" content="#06222e">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -102,6 +102,19 @@ svg.chartc text{font:11px Inter,sans-serif;fill:var(--soft)}
 .zone button.use{font:600 13px Inter,sans-serif;min-height:36px;padding:0 14px;border-radius:999px;border:1.5px solid var(--ink);background:none;color:var(--ink);cursor:pointer;flex:none}
 .zone details summary{font-weight:500;font-size:13px;color:var(--soft);min-height:30px}
 .zone ol,.chk ol{margin:4px 0 4px 18px;padding:0;font-size:13px;color:var(--soft)}
+.zl{display:block}.warnc{color:var(--warn)}
+.zone .zh small.zl{color:var(--ink);font-size:13px}.zone .zh small.zl .pos,.zone .zh small.zl.pos{color:var(--pos)}
+.zone button.use[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.zg{font-weight:600;font-size:14px;margin:10px 0 2px}
+details.more>summary{font-size:14px;min-height:44px}
+.hw>details{border-top:1px solid var(--line)}
+.hw>details>summary{min-height:46px;font-size:15px}
+.hw ol{margin:4px 0 10px 18px;padding:0;font-size:13px;color:var(--soft)}
+.hw details details summary{font-weight:500;font-size:13px;color:var(--soft)}
+#asWhy{margin-top:8px}#asWhy summary{font-weight:500;font-size:13px;color:var(--soft)}
+.odds{display:flex;gap:2px;height:22px;border-radius:6px;overflow:hidden}
+.odds i.pos{background:var(--pos)}.odds i.neg{background:var(--neg)}.odds i.soft{background:var(--soft)}
+table.wrap1 td:first-child{white-space:normal}
 .chk{display:grid;grid-template-columns:28px 1fr;gap:2px 8px;border-bottom:1px solid var(--line);padding:9px 0}
 .chk .ic{font-weight:700;font-size:16px;text-align:center;line-height:1.4}
 .chk .ic.pass{color:var(--pos)}.chk .ic.warn{color:var(--warn)}.chk .ic.fail{color:var(--neg)}.chk .ic.info{color:var(--soft)}
@@ -141,13 +154,25 @@ details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;alig
         <label>Account (USDT)<input id="account" inputmode="decimal" value="2000"></label>
         <label>Leverage (x)<input id="lev" inputmode="decimal" value="25"></label>
         <label>Taker fee (%)<input id="fee" inputmode="decimal" value="0.055"></label>
-        <label>Target (optional)<input id="target" inputmode="decimal" placeholder="2R if blank"></label>
+        <label>Target (optional)<input id="target" inputmode="decimal" placeholder="blank: your minimum"></label>
         <label>Expected hold (hours)<input id="hold" inputmode="decimal" value="24"></label>
+        <label>Minimum reward to risk<input id="minRr" inputmode="decimal" value="3"></label>
+        <p class="note" id="minNote" style="align-self:end;margin:0 0 4px"></p>
       </div>
       <details style="margin-top:10px"><summary>Maintenance margin</summary>
         <p class="note" id="mmrNote">Using Bybit's risk-limit tier for your position size.</p>
         <div class="grid"><label>Override MMR (%)<input id="mmrOv" inputmode="decimal" placeholder="auto"></label><label>Override deduction (USDT)<input id="dedOv" inputmode="decimal" placeholder="auto"></label></div>
       </details>
+    </div>
+    <div class="card" id="asCard">
+      <h2 id="asTitle" style="margin:0 0 4px">Is it asymmetric?</h2>
+      <p id="asText"></p>
+      <div id="asBody" hidden>
+        <div class="kpis" id="asKpis" style="margin-top:12px"></div>
+        <div id="asOdds"></div>
+        <div id="asWhy" class="hw"></div>
+        <div id="asMore" class="hw"></div>
+      </div>
     </div>
     <div class="card" id="anaCard">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
@@ -160,17 +185,17 @@ details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;alig
       <div class="scroll"><table id="atrTable"></table></div>
       <p class="note" id="volLine"></p>
       <h2>Stop zones</h2>
-      <p class="note">Tap Use to put a level into your stop. Open a line to see how it was worked out.</p>
+      <p class="note">Each stop shows the price where it starts to pay your minimum after costs. Tap Use to put it into your stop.</p>
       <div id="stopZones"></div>
       <h2>Target zones</h2>
-      <p class="note">Levels ahead of your entry where price has turned before, measured in R from your stop.</p>
+      <p class="note">Levels ahead of your entry where price has turned before, up to daily and weekly swings, after fees and funding.</p>
       <div id="targetZones"></div>
     </div>
     <div class="card" id="chkCard">
       <h2 style="margin-top:0">Pre-trade checklist</h2>
       <p class="note" id="chkSum"></p>
       <div id="checks"></div>
-      <p class="note" style="margin-top:8px">These checks describe the setup you entered. They are not a signal to trade; you make the call.</p>
+      <p class="note" style="margin-top:8px">These checks describe the setup you entered. They are not a signal to trade, and passing them all does not make a trade likely to win. You make the call.</p>
     </div>
     <div id="planErr"></div>
     <div class="card" id="planOut" hidden>
@@ -190,7 +215,7 @@ details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;alig
       <p id="carryHead" class="big" style="font-size:20px;margin:0 0 4px"></p>
       <p class="note" id="carrySub"></p>
       <div class="scroll"><table id="carryTable"></table></div>
-      <p class="note" style="margin-top:10px">Positive funding means longs pay shorts. Costs assume today's rate holds for the whole period and use your notional from the Risk tab; real rates reset every interval.</p>
+      <p class="note" style="margin-top:10px">Positive funding means longs pay shorts. Costs assume today's rate holds for the whole period and use your notional from the Plan tab; real rates reset every interval.</p>
     </div>
   </section>
 
@@ -213,6 +238,7 @@ details summary{cursor:pointer;font-weight:600;min-height:36px;display:flex;alig
         <label>Side<select id="jSide"><option value="long">Long</option><option value="short">Short</option></select></label>
         <label>Entry<input id="jEntry" inputmode="decimal"></label>
         <label>Stop<input id="jStop" inputmode="decimal"></label>
+        <label>Target<input id="jTarget" inputmode="decimal"></label>
         <label>Exit (blank if open)<input id="jExit" inputmode="decimal"></label>
         <label>Size (coins)<input id="jQty" inputmode="decimal"></label>
         <label>Fees + funding paid (USDT)<input id="jFees" inputmode="decimal" placeholder="0"></label>
