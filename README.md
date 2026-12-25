@@ -43,3 +43,5 @@ FRED can't be read from a web page, so `.github/workflows/liquidity.yml` runs `t
 - Losing runs assume independent trades, over 50 trades, at the break-even win rate until your journal has enough similar trades.
 
 Tests: `node test.js` (maths), `node test-dom.js` (page in jsdom with mocked exchange answers; needs jsdom).
+
+When calc.js or app.js changes, raise the `?v=` number on both script tags in index.html, so a phone never mixes an old page with a new script.
