@@ -180,5 +180,26 @@ is(!PC.analyse({ side: 'long', entry: 100, stop: 102, atrV: 2, lv: lv2, tfName: 
   const J = JSON.parse(require('fs').readFileSync(__dirname + '/liquidity.json', 'utf8')); U.check(J.weeks); is(J.weeks.every((w, i) => !i || Date.parse(w[0]) - Date.parse(J.weeks[i - 1][0]) === 7 * D), 'saved file: every week present');
 }
 
+// crowding: 7-day premium ranked in its year, read at 00:00 UTC from full days only
+{ const D = 864e5, t0 = Date.UTC(2026, 11, 26), day = t => new Date(t).toISOString().slice(0, 10), mk = (n, f, skip = []) => Object.fromEntries(Array.from({ length: n }, (_, i) => [day(t0 - (n - i) * D), f(i, n)]).filter((_, i) => !skip.includes(n - i)));
+  const up = mk(400, i => i * 1e-6); let r = PC.crowdAt(up, t0 + 5 * 36e5);
+  is(r.state === 'ok' && r.asOf === '2026-12-25' && r.n === 365, 'the reading uses full days up to yesterday'); near(r.rank, 1, 1e-12, 'highest of its year is 1'); near(r.avg, 396e-6, 1e-12, 'average of the last 7 days');
+  near(PC.crowdAt(mk(400, i => -i * 1e-6), t0).rank, 1 / 365, 1e-12, 'lowest of its year is 1 in 365'); near(PC.crowdAt(mk(400, () => 1e-4), t0).rank, 183 / 365, 1e-12, 'ties share the middle place');
+  is(PC.crowdAt({ ...up, '2026-12-26': 9 }, t0 + 23 * 36e5).rank === r.rank, 'a day still running is never used'); is(PC.crowdAt({ ...up, '2026-12-26': 0 }, t0 + D).rank < 1, 'and counts once it has ended');
+  r = PC.crowdAt(up, t0 + D); is(r.state === 'late' && r.asOf === '2026-12-25' && r.due === '2026-12-26' && r.rank === 1, 'one day missing: the day before, marked late'); r = PC.crowdAt(up, t0 + 2 * D); is(r.state === 'old' && r.rank === null, 'two days missing: no reading');
+  is(PC.crowdAt(mk(300, i => i), t0) === null && PC.crowdAt({}, t0) === null && PC.crowdAt(null, t0) === null && PC.crowdAt(up, NaN) === null, 'no reading without a year of days');
+  is(PC.crowdAt(mk(400, i => i * 1e-6, [2, 3]), t0)?.n > 350 && PC.crowdAt(mk(400, i => i * 1e-6, [2, 3, 4]), t0) === null, 'two of the seven days may be missing, not three');
+  const C = PC.isCrowded; is(C('long', 0.67) && !C('long', 2 / 3) && C('short', 0.33) && !C('short', 1 / 3) && C('long', 0.1) === false && C('short', 0.9) === false && C('long', null) === null, 'long crowded in the top third, short in the bottom third');
+  const tr = (rank, n, x) => Array.from({ length: n }, (_, i) => ({ side: 'long', entry: 100, stop: 99, exit: i % 2 ? 100 + x : 99, qty: 1, fees: 0, cr: { rank } }));
+  let q = PC.crowdRecord([...tr(0.9, 19, 1), ...tr(0.5, 30, 3), { side: 'long', entry: 100, stop: 99, exit: 101, qty: 1 }]); is(!q.enough && q.with.n === 19 && q.against.n === 30 && q.tagged === 49, 'no comparison before 20 on each side; trades without a reading are left out');
+  q = PC.crowdRecord([...tr(0.9, 20, 1), ...tr(0.5, 20, 3)]); is(q.enough, 'comparison from 20 each'); near(q.diff, -1, 1e-9, 'crowded less not crowded');
+  // the test's own figures (factor-ranking, Binance, Python), as known at 00:00 UTC on each date
+  const F = JSON.parse(require('fs').readFileSync(__dirname + '/crowding.json', 'utf8')), at = (k, d) => PC.crowdAt(Object.fromEntries(F.days.map(x => [x[0], x[k]])), Date.parse(d + 'T00:00:00Z'))?.rank;
+  if (F.days[0][0] <= '2025-12-05') { near(at(1, '2026-12-26'), 0.928767, 1e-5, 'BTC on Dec 26 as in the test'); near(at(2, '2026-12-26'), 0.882192, 1e-5, 'ETH on Dec 26 as in the test'); }
+  const U = require('./tools/update-crowding.js'), z = require('zlib'), body = Buffer.from('open_time,open,high,low,close,volume\n' + Array.from({ length: 24 }, (_, i) => `${Date.UTC(2026, 11, 25, i)},0,0,0,${(i * 1e-5).toFixed(8)},0`).join('\n')), name = Buffer.from('a.csv'), comp = z.deflateRawSync(body);
+  const lh = Buffer.alloc(30), ch = Buffer.alloc(46), en = Buffer.alloc(22); lh.writeUInt32LE(0x04034b50); lh.writeUInt16LE(name.length, 26); ch.writeUInt32LE(0x02014b50); ch.writeUInt16LE(8, 10); ch.writeUInt32LE(comp.length, 20); en.writeUInt32LE(0x06054b50); en.writeUInt32LE(30 + name.length + comp.length, 16);
+  const csv = U.unzip(Buffer.concat([lh, name, comp, ch, name, en])); near(U.dayMean(csv, '2026-12-25'), 11.5e-5, 1e-12, 'job: unzips a file and averages its 24 closes'); is(U.dayMean(csv.split('\n').slice(0, 15).join('\n'), '2026-12-25') === null, 'job: a day with 14 hours is not a full day');
+  let bad = 0; for (const f of [() => U.dayMean(csv, '2026-12-24'), () => U.dayMean(csv.replace('0.00001000', '7'), '2026-12-25'), () => U.unzip(Buffer.from('<html>not a zip file at all</html>')), () => U.check(F.days.slice(0, 50)), () => U.check(F.days.filter((_, i) => i !== 5))]) try { f(); } catch (e) { bad++; } is(bad === 5, 'job refuses the wrong day, a silly number, a web page, a short file and a gap'); U.check(F.days); }
+
 console.log(fails ? `\n${fails} FAILED` : '\nAll maths checks passed');
 process.exit(fails ? 1 : 0);

@@ -234,14 +234,36 @@
     return { state, date: cur[0], due, now: now_, then, chg, dir: state === 'old' ? null : chg > 0 ? 'up' : 'down' };
   }
   const withLiquidity = t => t.liq && (t.liq.dir === 'up' || t.liq.dir === 'down') ? (t.side === 'short') === (t.liq.dir === 'down') : null;
-  /* Your closed trades taken with liquidity against those taken against it. Says nothing until both sides have 20. */
-  function liquidityRecord(trades) {
-    const side = w => { const s = trades.filter(t => withLiquidity(t) === w).map(tradeStats).filter(x => !x.open && fin(x.rn)), n = s.length, m = n ? s.reduce((a, x) => a + x.rn, 0) / n : null;
+  /* Your closed trades split in two by a yes/no reading saved with each. Says nothing until both sides have 20. */
+  function splitRecord(trades, of) {
+    const side = w => { const s = trades.filter(t => of(t) === w).map(tradeStats).filter(x => !x.open && fin(x.rn)), n = s.length, m = n ? s.reduce((a, x) => a + x.rn, 0) / n : null;
       return { n, win: n ? s.filter(x => x.win).length / n : null, mean: m, v: n > 1 ? s.reduce((a, x) => a + (x.rn - m) ** 2, 0) / (n - 1) / n : null }; };
-    const a = side(true), b = side(false), enough = a.n >= MIN_SAMPLE && b.n >= MIN_SAMPLE, out = { with: a, against: b, need: MIN_SAMPLE, enough, tagged: trades.filter(t => withLiquidity(t) != null).length };
+    const a = side(true), b = side(false), enough = a.n >= MIN_SAMPLE && b.n >= MIN_SAMPLE, out = { with: a, against: b, need: MIN_SAMPLE, enough, tagged: trades.filter(t => of(t) != null).length };
     if (enough) { const h = 1.96 * Math.sqrt(a.v + b.v); out.diff = a.mean - b.mean; out.lo = out.diff - h; out.hi = out.diff + h; }
     return out;
   }
+  const liquidityRecord = trades => splitRecord(trades, withLiquidity);
+
+  // ---------- crowding: the rule from the factor test ----------
+  /* The perp's premium over spot, hourly closes averaged by UTC day, then over the last 7 days (at least 5 present). Read at 00:00 UTC from full days
+     only, and ranked among the last 365 daily readings, itself included, ties sharing their place: 1 is the highest of the year.
+     A long is crowded in the top third, a short in the bottom third.
+     days: { 'YYYY-MM-DD': average premium as a fraction }.
+     state: ok = this day's reading; late = the last full day is missing, so this is the day before's; old = more than that, no reading. */
+  const CROWD_YEAR = 365, CROWD_MIN = 350, CROWD_WEEK = 7;
+  function crowdAt(days, now) {
+    const last = Object.keys(days || {}).filter(d => fin(days[d]) && dayMs(d) < now - DAY + 1).sort().pop(); if (!last || !fin(now)) return null;
+    const due = Math.floor(now / DAY) * DAY, t = Math.min(due, dayMs(last) + DAY), missed = Math.round((due - t) / DAY);
+    const week = u => { let s = 0, n = 0; for (let k = 1; k <= CROWD_WEEK; k++) { const v = days[isoDay(u - k * DAY)]; if (fin(v)) { s += v; n++; } } return n >= 5 ? s / n : null; };
+    const out = { state: missed >= 2 ? 'old' : missed ? 'late' : 'ok', asOf: last, due: isoDay(due - DAY), rank: null }; if (missed >= 2) return out;
+    const cur = week(t), year = []; for (let k = 0; k < CROWD_YEAR; k++) { const v = week(t - k * DAY); if (v != null) year.push(v); }
+    if (cur == null || year.length < CROWD_MIN) return null;
+    const less = year.filter(v => v < cur).length, same = year.filter(v => v === cur).length, sorted = year.sort((a, b) => a - b), at = q => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+    return Object.assign(out, { rank: (less + (same + 1) / 2) / year.length, avg: cur, n: year.length, low: at(1 / 3), high: at(2 / 3) });
+  }
+  const isCrowded = (side, rank) => fin(rank) ? (side === 'short' ? rank < 1 / 3 : rank > 2 / 3) : null;
+  const crowdedTrade = t => t.cr ? isCrowded(t.side, t.cr.rank) : null;
+  const crowdRecord = trades => splitRecord(trades, crowdedTrade);
 
   // ---------- setup analysis ----------
   // Candles: [{t,o,h,l,c}] ascending. The newest bar is still forming, so ATR and swings use closed bars only.
@@ -354,6 +376,6 @@
     return res;
   }
 
-  const api = { fundingCount, fundingPerCoin, netTrade, targetForNet, ncdf, reach, twoBarrier, runChance, longestRun, runDrop, riskForDrop, exitPlans, similarTrades, MIN_SAMPLE, liquidityAt, withLiquidity, liquidityRecord, atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
+  const api = { fundingCount, fundingPerCoin, netTrade, targetForNet, ncdf, reach, twoBarrier, runChance, longestRun, runDrop, riskForDrop, exitPlans, similarTrades, MIN_SAMPLE, liquidityAt, withLiquidity, liquidityRecord, crowdAt, isCrowded, crowdedTrade, crowdRecord, atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.PC = api;
 })(typeof window !== 'undefined' ? window : this);

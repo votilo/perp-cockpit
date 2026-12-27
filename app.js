@@ -204,6 +204,71 @@ function renderLiq() {
       'Test: BTC and ETH, 2020 to 2026, 2 ATR stop on 4h, 0.055% a side and real funding. 8 weeks was picked on 2011 to 2019 only. 4 of the 24 trade filters tried did this well, so the best one is flattered.'])}`);
 }
 
+// ---------- crowding: is the perp's premium unusually far your way? Bybit's own history, and a saved copy of Binance's, the exchange it was tested on ----------
+const CROWD_SYMS = ['BTCUSDT', 'ETHUSDT'], CROWD_URLS = ['crowding.json', 'https://raw.githubusercontent.com/votilo/perp-cockpit/main/crowding.json'], CROWD_DAYS = 385;
+const dayOf = t => new Date(t).toISOString().slice(0, 10), premOk = v => fin(v) && Math.abs(v) < 0.05;
+let crowdBy = store.get('pc-crowd-by', {}), crowdBn = store.get('pc-crowd-bn', null), crowdTried = {}, crowdBusy = {};
+const bnOk = x => Array.isArray(x?.days) && x.days.length > 300 && x.days.every(r => /^\d{4}-\d\d-\d\d$/.test(r[0]) && [1, 2].every(k => r[k] === null || premOk(r[k])));
+const lastOf = x => x.days[x.days.length - 1][0];
+if (!bnOk(crowdBn)) crowdBn = null;
+if (!crowdBy || typeof crowdBy !== 'object') crowdBy = {};
+// Bybit: only full days not read before, 41 days a call, so about 10 calls the first time and one a day after that.
+async function readCrowdBybit(sym) {
+  const today = Math.floor(Date.now() / 864e5) * 864e5, have = crowdBy[sym] || {}, need = [];
+  for (let k = CROWD_DAYS; k >= 1; k--) if (have[dayOf(today - k * 864e5)] === undefined) need.push(today - k * 864e5);
+  if (!need.length) return;
+  const parts = []; for (const t of need) { const p = parts[parts.length - 1]; if (p && t - p[0] < 41 * 864e5) p.push(t); else parts.push([t]); }
+  const add = {}, one = async p => {
+    const r = await by(`/v5/market/premium-index-price-kline?category=linear&symbol=${sym}&interval=60&start=${p[0]}&end=${p[p.length - 1] + 23 * 36e5}&limit=1000`), sum = {};
+    for (const x of r.list || []) { const v = num(x[4]); if (premOk(v)) (sum[dayOf(+x[0])] ||= []).push(v); }
+    if (!Object.keys(sum).length) return;
+    for (const t of p) { const a = sum[dayOf(t)]; if (a?.length >= 20) add[dayOf(t)] = +avg(a).toFixed(10); else if (today - t > 3 * 864e5) add[dayOf(t)] = null; }
+  };
+  await one(parts.pop());                          // the newest days first: if Bybit doesn't answer, the rest isn't asked for
+  await Promise.allSettled(parts.map(one));
+  if (!Object.keys(add).length) return;
+  const all = { ...have, ...add }, from = dayOf(today - 500 * 864e5);
+  crowdBy[sym] = Object.fromEntries(Object.keys(all).filter(d => d >= from).sort().map(d => [d, all[d]])); store.set('pc-crowd-by', crowdBy);
+}
+async function readCrowdBinance() {
+  const got = (await Promise.all(CROWD_URLS.map(u => j(u).catch(() => null)))).filter(bnOk).concat(crowdBn || []);
+  if (got.length) { crowdBn = got.reduce((a, b) => lastOf(b) > lastOf(a) ? b : a); store.set('pc-crowd-bn', crowdBn); }
+}
+async function loadCrowd(sym, force) {
+  if (!CROWD_SYMS.includes(sym)) return;
+  const go = async (k, wait, f) => { if (crowdBusy[k] || (!force && Date.now() - (crowdTried[k] || 0) < wait)) return; crowdBusy[k] = true; crowdTried[k] = Date.now(); try { await f(); } catch (e) {} crowdBusy[k] = false; renderCrowd(); noteLiq(); };
+  await Promise.all([go(sym, 6e5, () => readCrowdBybit(sym)), go('bn', 36e5, readCrowdBinance)]);
+}
+/* The reading that applied at a time, from full days before it. Bybit's when it is as fresh as Binance's, otherwise Binance's. other = the second exchange, as a cross-check. */
+function crowdFor(sym, at) {
+  const c = CROWD_SYMS.indexOf(sym); if (c < 0 || !fin(at)) return null;
+  const t = Math.min(at, Date.now()), read = (src, days) => { const r = days && PC.crowdAt(days, t); return r ? { ...r, src } : null; };
+  const a = read('Bybit', crowdBy[sym]), b = read('Binance', crowdBn && Object.fromEntries(crowdBn.days.map(r => [r[0], r[c + 1]])));
+  const best = [a, b].filter(Boolean).sort((x, y) => (y.rank != null) - (x.rank != null) || y.asOf.localeCompare(x.asOf))[0]; if (!best) return null;
+  const other = best === a ? b : a; return { ...best, other: other?.rank != null ? other : null };
+}
+const crowdSave = (sym, date) => { const r = crowdFor(sym, Date.parse(date)); return r?.rank == null ? null : { rank: +r.rank.toFixed(4), src: r.src, asOf: r.asOf, ...(r.other ? { other: { rank: +r.other.rank.toFixed(4), src: r.other.src, asOf: r.other.asOf } } : {}) }; };
+const place = r => { const n = Math.round(r * 100); return n >= 50 ? `higher than ${Math.min(99, n)}%` : `lower than ${Math.min(99, 100 - n)}%`; };   // of the past year's days
+const crowdWord = (side, rank) => PC.isCrowded(side, rank) ? 'crowded' : 'not crowded';
+function renderCrowd() {
+  const on = CROWD_SYMS.includes(S.sym); $('d-crowd').hidden = !on; if (!on) return;
+  const r = crowdFor(S.sym, Date.now()), show = (t, x) => { $('crowdTitle').textContent = t; $('crowdSum').textContent = x; }, coin = info(S.sym).base, busy = crowdBusy[S.sym] || crowdBusy.bn;
+  if (!r || r.rank == null) { show(r ? 'Crowding: out of date' : 'Crowding: no reading', r ? `The last figures are for ${fDay(r.asOf)}, so there is no reading and nothing is saved with a trade.` : busy || !crowdTried.bn ? 'Reading the figures…' : "The figures didn't load. Try Refresh."); $('crowdBody').innerHTML = ''; return; }
+  const p4 = v => spct(v * 100, 3), yes = PC.isCrowded(S.side, r.rank), o = r.other, split = o && PC.isCrowded(S.side, o.rank) !== yes;
+  show(`Your ${S.side} is ${crowdWord(S.side, r.rank)}`, `${coin} premium is ${place(r.rank)} of the past year. ${r.src}, to ${fDay(r.asOf)}.${split ? ` ${o.src} says ${crowdWord(S.side, o.rank)}.` : ''}`);
+  const row = x => `<tr class="${x === r ? 'me' : ''}"><td>${x.src}<small>to ${fDay(x.asOf)}</small></td><td>${p4(x.avg)}</td><td>${(x.rank * 100).toFixed(0)}</td><td>${crowdWord(S.side, x.rank)}</td></tr>`;
+  setHtml('crowdBody', `<p><b>For information. It is not a proven edge.</b> On past multi-day trades that chased a breakout, crowded ones lost about 13 per 100 risked and the rest made about 34. Luck does that well about 1 time in 11, and 2026 went the other way on 11 trades. It was weaker on ETH.</p>
+    <p>Crowded means the perp is priced unusually high against spot for a long, or unusually low for a short: others are already leaning your way.${r.avg < 0 && r.rank > 2 / 3 ? ' It is below spot now, but less than on most days of the past year, so it counts as high.' : r.avg > 0 && r.rank < 1 / 3 ? ' It is above spot now, but less than on most days of the past year, so it counts as low.' : ''}</p>
+    <table><thead><tr><th>Exchange</th><th>7-day premium</th><th>Place, of 100</th><th>Your ${S.side}</th></tr></thead><tbody>${row(r)}${o ? row(o) : ''}</tbody></table>
+    ${how('crowd', ['Premium = the perp\'s price against the spot index, from the exchange\'s own premium index. Hourly closes, averaged by UTC day, then over the last 7 full days.',
+      `${r.src}: 7-day average ${p4(r.avg)}. Ranked among the last ${r.n} daily readings it sits at ${(r.rank * 100).toFixed(1)} of 100, where 100 is the highest.`,
+      `A long is crowded in the top third, above about ${p4(r.high)} today. A short is crowded in the bottom third, below about ${p4(r.low)}.`,
+      `Read at 00:00 UTC from full days only, the same way it was tested. This one uses days up to ${fDay(r.asOf)}.${r.state === 'late' ? ` Figures for ${fDay(r.due)} are not in yet, so it is a day behind. In the test a day-old reading agreed 9 times in 10. After two missing days there is no reading.` : ''}`,
+      r.src === 'Bybit' ? 'Bybit is where you trade, so its reading comes first. The test used Binance prices, so Binance is shown beside it when it has loaded.' : 'Bybit\'s history didn\'t load, so this is Binance\'s, the exchange the test used. Its figures come out about half a day after each day ends.',
+      `Test: 266 multi-day breakout trades on BTC and ETH, 2020 to 2026, after fees and funding. 9% chance of luck against a pass mark of 1%, and about half the gap also showed on random entries. Funding rates gave nearly the same split, so they are not a second vote.`,
+      'It never passes or fails a trade. Stock perps were not tested, so they have no reading.'])}`);
+}
+
 // ---------- state ----------
 const S = Object.assign({ sym: 'BTCUSDT', side: 'long', mode: 'isolated', risk: '100', riskUnit: 'usdt', account: '2000', fee: '0.055', hold: '', minRr: '3', tf: '60', lev: {}, recent: [] },
   store.get('pc-settings', {}));
@@ -252,7 +317,7 @@ const fq = q => fp(q, info(S.sym).qtyStep > 0 ? qtyDp() : q >= 1000 ? 0 : q >= 1
 // ---------- loading ----------
 async function load(first) {
   const seq = ++loadSeq, sym = S.sym;
-  $('status').textContent = `Reading ${sym}…`; loadLiq(first);
+  $('status').textContent = `Reading ${sym}…`; loadLiq(first); loadCrowd(sym, first);
   if (first) { try { await loadInstruments(); fillSymbols(); } catch (e) { fillSymbols(); } }
   const [res, cnd] = await Promise.all([
     Promise.all(VENUES.map(v => READ[v](sym).then(d => ({ v, ok: true, d })).catch(e => ({ v, ok: false, why: /not listed/.test(e.message) ? 'not listed' : 'unavailable' })))),
@@ -351,7 +416,7 @@ function currentPlan() {
   return p;
 }
 
-function renderRisk() { renderNumbers(); renderAnalysis(); renderLiq(); }
+function renderRisk() { renderNumbers(); renderAnalysis(); renderLiq(); renderCrowd(); }
 function renderNumbers() {
   document.querySelectorAll('.seg.long button').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.side));
   document.querySelectorAll('#modeSeg button').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.mode));
@@ -714,13 +779,18 @@ function fillForm(t) {
   for (const [k, id] of [['entry', 'jEntry'], ['stop', 'jStop'], ['target', 'jTarget'], ['exit', 'jExit'], ['qty', 'jQty'], ['fees', 'jFees']]) $(id).value = t[k] ?? '';
   $('jTags').value = (t.tags || []).join(', '); $('jWhy').value = t.why || ''; noteLiq();
 }
-// The reading saved with the trade in the form. An edit keeps what was saved unless you change the date or the symbol.
-function formLiq() {
+// The readings saved with the trade in the form. An edit keeps what was saved unless you change the date or the symbol.
+function formReads() {
   const was = editId && J.find(x => x.id === editId), date = $('jDate').value || nowLocal(), sym = $('jSym').value.trim().toUpperCase();
-  return was && was.date === date && was.sym === sym ? was.liq || null : liqFor(sym, date);
+  return was && was.date === date && was.sym === sym ? { liq: was.liq || null, cr: was.cr || null, kept: true } : { liq: liqFor(sym, date), cr: crowdSave(sym, date) };
 }
 const liqTxt = t => `US liquidity ${WAY[t.liq.dir]} on ${fDay(t.liq.asOf)}, ${PC.withLiquidity(t) ? 'with' : 'against'} this trade`;
-function noteLiq() { const l = formLiq(); $('jLiq').textContent = l ? `Saved with it: ${liqTxt({ side: $('jSide').value, liq: l })}.` : 'No liquidity reading for this trade.'; }
+const crTxt = t => `${crowdWord(t.side, t.cr.rank)[0].toUpperCase() + crowdWord(t.side, t.cr.rank).slice(1)}, premium at ${(t.cr.rank * 100).toFixed(0)} of 100 on ${esc(t.cr.src)} to ${fDay(t.cr.asOf)}`;
+function noteLiq() {
+  const r = formReads(), side = $('jSide').value, sym = $('jSym').value.trim().toUpperCase();
+  $('jLiq').textContent = r.liq ? `Saved with it: ${liqTxt({ side, liq: r.liq })}.` : 'No liquidity reading for this trade.';
+  $('jCrowd').textContent = r.cr ? `Saved with it: ${crTxt({ side, cr: r.cr })}.` : CROWD_SYMS.includes(sym) ? 'No crowding reading for this trade.' : '';
+}
 function readForm() {
   return { date: $('jDate').value || nowLocal(), sym: $('jSym').value.trim().toUpperCase(), side: $('jSide').value,
     entry: num($('jEntry').value), stop: num($('jStop').value), target: num($('jTarget').value), exit: num($('jExit').value), qty: num($('jQty').value), fees: num($('jFees').value) ?? 0,
@@ -749,7 +819,7 @@ function renderJournal() {
     const n = x => fu(x, dpN(x));
     return `<div class="trade"><div class="a"><span>${esc(t.sym)} <span class="${t.side === 'long' ? 'pos' : 'neg'}">${t.side}</span></span><span class="${r.open ? 'soft' : r.win ? 'pos' : 'neg'}">${r.open ? 'Open' : `${fsign(r.rn, 2)}R${r.pnl != null ? `, ${fsign(r.pnl)}` : ''}`}</span></div>
       <p>${esc(new Date(t.date).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }))}. In at ${n(t.entry)}${t.exit ? `, out at ${n(t.exit)}` : ''}, stop ${n(t.stop)}${t.target ? `, target ${n(t.target)}` : ''}${t.qty ? `, size ${t.qty}` : ''}.</p>
-      ${t.why ? `<p style="white-space:pre-wrap;color:var(--ink)">${esc(t.why)}</p>` : ''}${(t.tags || []).length ? `<p>${esc(t.tags.join(', '))}</p>` : ''}${PC.withLiquidity(t) != null ? `<p>${esc(liqTxt(t))}</p>` : ''}
+      ${t.why ? `<p style="white-space:pre-wrap;color:var(--ink)">${esc(t.why)}</p>` : ''}${(t.tags || []).length ? `<p>${esc(t.tags.join(', '))}</p>` : ''}${PC.withLiquidity(t) != null ? `<p>${esc(liqTxt(t))}</p>` : ''}${PC.crowdedTrade(t) != null ? `<p>${crTxt(t)}</p>` : ''}
       <div class="btns"><button class="plain" data-e="${t.id}" type="button">${r.open ? 'Close or edit' : 'Edit'}</button><button class="plain" data-d="${t.id}" type="button">Delete</button></div></div>`;
   }).join('') : '<p>No trades yet. Set one up on Plan and tap Log this setup, or log one here.</p>';
   const tags = {};
@@ -759,16 +829,20 @@ function renderJournal() {
     const a = tags[g], w = a.filter(s => s.win).length, rs = a.map(s => s.rn).filter(fin);
     return `<tr><td>${esc(g)}</td><td>${a.length}</td><td>${pct(w / a.length * 100, 0)}</td><td>${rs.length ? fsign(avg(rs), 2) : '–'}</td><td>${fsign(a.reduce((q, s) => q + (s.pnl || 0), 0))}</td></tr>`;
   }).join('')}</tbody></table></div>` : '';
-  const q = PC.liquidityRecord(J), line = (n, s) => `<tr><td>${n}</td><td>${s.n}</td><td>${pct(s.win * 100, 0)}</td><td>${fsign(s.mean, 2)}</td></tr>`;
-  $('jLiqBox').innerHTML = !q.tagged ? '' : `<h2 class="sec" style="margin:22px 0 4px">With and against US liquidity</h2>${!q.enough ? `<p>${q.with.n} closed with it, ${q.against.n} against it. Each side needs ${q.need} before comparing them says much.</p>`
-    : `<table><thead><tr><th></th><th>Trades</th><th>Wins</th><th>Average R</th></tr></thead><tbody>${line('With it', q.with)}${line('Against it', q.against)}</tbody></table>
-      <p style="margin-top:8px">Trades with liquidity did ${fu(Math.abs(q.diff))}R ${q.diff >= 0 ? 'better' : 'worse'} on average. ${q.lo > 0 || q.hi < 0 ? 'That is more than luck usually explains.' : 'That is still within what luck alone can do.'}</p>
-      ${how('liqrec', [`Difference ${fsign(q.diff)}R after costs, likely range ${fsign(q.lo)}R to ${fsign(q.hi)}R (± 1.96 standard errors)`, 'Counts closed trades with a stop and a saved reading. Several trades in the same week share one reading, so the real uncertainty is wider than this.'])}`}`;
+  const line = (n, s) => `<tr><td>${n}</td><td>${s.n}</td><td>${pct(s.win * 100, 0)}</td><td>${fsign(s.mean, 2)}</td></tr>`;
+  const box = (id, q, x) => { $(id).innerHTML = !q.tagged ? '' : `<h2 class="sec" style="margin:22px 0 4px">${x.title}</h2>${!q.enough ? `<p>${x.count(q)} Each side needs ${q.need} before comparing them says much.</p>`
+    : `<table><thead><tr><th></th><th>Trades</th><th>Wins</th><th>Average R</th></tr></thead><tbody>${line(x.a, q.with)}${line(x.b, q.against)}</tbody></table>
+      <p style="margin-top:8px">${x.name} did ${fu(Math.abs(q.diff))}R ${q.diff >= 0 ? 'better' : 'worse'} on average. ${q.lo > 0 || q.hi < 0 ? 'That is more than luck usually explains.' : 'That is still within what luck alone can do.'}</p>
+      ${how(id, [`Difference ${fsign(q.diff)}R after costs, likely range ${fsign(q.lo)}R to ${fsign(q.hi)}R (± 1.96 standard errors)`, x.note])}`}`; };
+  box('jLiqBox', PC.liquidityRecord(J), { title: 'With and against US liquidity', a: 'With it', b: 'Against it', name: 'Trades with liquidity', count: q => `${q.with.n} closed with it, ${q.against.n} against it.`,
+    note: 'Counts closed trades with a stop and a saved reading. Several trades in the same week share one reading, so the real uncertainty is wider than this.' });
+  box('jCrowdBox', PC.crowdRecord(J), { title: 'Crowded and not crowded', a: 'Crowded', b: 'Not crowded', name: 'Crowded trades', count: q => `${q.with.n} closed crowded, ${q.against.n} not crowded.`,
+    note: 'Counts closed BTC and ETH trades with a stop and a saved reading, whatever the setup. The test covered multi-day breakout trades only. Trades close together share much of the same reading, so the real uncertainty is wider than this.' });
 }
-const CSV_COLS = ['date', 'symbol', 'side', 'entry', 'stop', 'exit', 'qty', 'fees', 'r', 'pnl', 'tags', 'reason', 'target', 'r_after_costs', 'liquidity', 'liquidity_change_bn', 'liquidity_date'];
+const CSV_COLS = ['date', 'symbol', 'side', 'entry', 'stop', 'exit', 'qty', 'fees', 'r', 'pnl', 'tags', 'reason', 'target', 'r_after_costs', 'liquidity', 'liquidity_change_bn', 'liquidity_date', 'crowding_rank', 'crowding_source', 'crowding_date', 'crowding_rank_2', 'crowding_source_2', 'crowding_date_2'];
 function toCSV() {
   const q = v => { const s = String(v ?? ''); return /[",\n\r]/.test(s) || /^[=+\-@]/.test(s) && isNaN(+s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  return [CSV_COLS.join(','), ...J.map(t => { const r = PC.tradeStats(t); return [t.date, t.sym, t.side, t.entry, t.stop, t.exit ?? '', t.qty, t.fees, r.r == null ? '' : r.r.toFixed(3), r.pnl == null ? '' : r.pnl.toFixed(2), (t.tags || []).join('; '), t.why, t.target ?? '', r.rn == null ? '' : r.rn.toFixed(3), WAY[t.liq?.dir] ?? '', t.liq?.chg ?? '', t.liq?.asOf ?? ''].map(q).join(','); })].join('\n');
+  return [CSV_COLS.join(','), ...J.map(t => { const r = PC.tradeStats(t); return [t.date, t.sym, t.side, t.entry, t.stop, t.exit ?? '', t.qty, t.fees, r.r == null ? '' : r.r.toFixed(3), r.pnl == null ? '' : r.pnl.toFixed(2), (t.tags || []).join('; '), t.why, t.target ?? '', r.rn == null ? '' : r.rn.toFixed(3), WAY[t.liq?.dir] ?? '', t.liq?.chg ?? '', t.liq?.asOf ?? '', t.cr?.rank ?? '', t.cr?.src ?? '', t.cr?.asOf ?? '', t.cr?.other?.rank ?? '', t.cr?.other?.src ?? '', t.cr?.other?.asOf ?? ''].map(q).join(','); })].join('\n');
 }
 function parseCSV(text) {
   const rows = []; let row = [], f = '', q = false;
@@ -803,7 +877,7 @@ function bind() {
     if (id === 'lev' && num($('lev').value)) S.lev[S.sym] = num($('lev').value);
     save(); renderRisk(); renderCarry();
   });
-  $('refresh').onclick = () => { liqTried = 0; load(); };
+  $('refresh').onclick = () => { liqTried = 0; crowdTried = {}; load(); };
   $('tfSeg').addEventListener('click', e => { const v = e.target.dataset.v; if (v) { S.tf = v; save(); renderHold(); renderPlan(); } });
   $('t-risk').addEventListener('click', e => {
     const use = e.target.closest('button[data-use]'), set = e.target.closest('button[data-set]'), pk = e.target.closest('button[data-pick]');
@@ -820,13 +894,13 @@ function bind() {
     showTab('jour'); $('jWhy').focus(); window.scrollTo({ top: 0 });
   };
   $('jSave').onclick = () => {
-    const t = readForm(), l = formLiq(); t.liq = l || undefined;
+    const t = readForm(), r = formReads(); t.liq = r.liq || undefined; t.cr = r.cr || undefined;
     if (!t.sym || !(t.entry > 0) || !(t.stop > 0)) { jMsg('A trade needs a symbol, an entry and a stop.'); return; }
     if (editId) { const k = J.findIndex(x => x.id === editId); if (k >= 0) J[k] = { ...J[k], ...t }; }
     else J.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ...t });
     saveJ(); renderRisk(); closeForm(); jMsg('Trade saved.'); renderJournal();
   };
-  for (const id of ['jDate', 'jSym', 'jSide']) $(id).addEventListener('input', noteLiq);
+  for (const id of ['jDate', 'jSym', 'jSide']) $(id).addEventListener('input', () => { noteLiq(); if (id === 'jSym') loadCrowd($('jSym').value.trim().toUpperCase()); });
   $('jNew').onclick = () => { editId = null; openForm('Log a trade', {}); };
   $('jCancel').onclick = closeForm;
   $('jList').addEventListener('click', e => {
@@ -849,6 +923,8 @@ function bind() {
       const g = k => ix(k) >= 0 ? r[ix(k)] : '';
       const t = { date: g('date'), sym: g('symbol').toUpperCase(), side: g('side') === 'short' ? 'short' : 'long', entry: num(g('entry')), stop: num(g('stop')), target: num(g('target')), exit: num(g('exit')), qty: num(g('qty')), fees: num(g('fees')) ?? 0, tags: g('tags').split(/[;,]/).map(s => s.trim()).filter(Boolean), why: g('reason') };
       const lq = { rising: 'up', falling: 'down' }[g('liquidity').trim().toLowerCase()], ld = g('liquidity_date').trim(); if (lq && /^\d{4}-\d\d-\d\d$/.test(ld)) t.liq = { dir: lq, chg: num(g('liquidity_change_bn')), asOf: ld };
+      const cr = k => { const v = num(g('crowding_rank' + k)), src = g('crowding_source' + k).trim(), d = g('crowding_date' + k).trim(); return v > 0 && v <= 1 && ['Bybit', 'Binance'].includes(src) && /^\d{4}-\d\d-\d\d$/.test(d) ? { rank: v, src, asOf: d } : null; };
+      if (cr('')) t.cr = { ...cr(''), ...(cr('_2') ? { other: cr('_2') } : {}) };
       if (!t.sym || !(t.entry > 0) || !(t.stop > 0)) continue;
       if (J.some(x => x.date === t.date && x.sym === t.sym && x.entry === t.entry && x.side === t.side)) continue;
       J.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ...t }); added++;

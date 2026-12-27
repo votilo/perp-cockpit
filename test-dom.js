@@ -3,7 +3,7 @@ const path = require('path');
 const { JSDOM } = require(process.env.JSDOM || 'jsdom');
 const fs = require('fs');
 const dir = __dirname;
-const now = Date.now(), H = 36e5;
+const now = Date.now(), H = 36e5; let calls = [];
 
 function series(n, ms, start) {   // deterministic wavy random walk, newest first like the APIs
   const out = []; let p = start, s = 7;
@@ -30,13 +30,18 @@ function fixtures(mode) {
   };
   const sat = Math.floor(now / 864e5) - (Math.floor(now / 864e5) + 5) % 7, day = n => new Date(n * 864e5).toISOString().slice(0, 10);
   const weeks = miss => ({ source: 'FRED', updated: new Date(now).toISOString(), weeks: Array.from({ length: 40 }, (_, i) => { const w = sat - 3 - 7 * (39 - i + miss); return [day(w), 6700000 + i * 10000, 850000, 2, day(w + 1)]; }) });
+  // crowding: Bybit rises all year, so its last week is the highest; Binance's copy falls, and is a day behind (three days in the preview)
+  const D0 = Math.floor(now / 864e5), crowd = miss => ({ source: 'Binance', updated: new Date(now).toISOString(), days: Array.from({ length: 470 }, (_, i) => [day(D0 - miss - 470 + i), (mode === 'live' ? -i : i) * 1e-6, i * 1e-6]) });
   return url => {
+    calls.push(url);
+    if (url.endsWith('crowding.json')) { if (mode === 'snapshot' && /^http/.test(url)) throw new Error('csp'); return crowd(mode === 'snapshot' ? 2 : 1); }
     if (url.endsWith('liquidity.json')) { if (mode === 'snapshot') { if (/^http/.test(url)) throw new Error('csp'); return weeks(1); } if (mode === 'nobybit') return weeks(2); return weeks(/^http/.test(url) ? 0 : 1); }
     if (url.endsWith('snapshot.json')) { if (mode !== 'snapshot') throw new Error('no'); return JSON.parse(fs.readFileSync(path.join(dir, 'snapshot.json'), 'utf8')); }
     if (mode === 'snapshot') throw new Error('csp');
     if (url.includes('bybit') || url.includes('bytick')) {
       if (mode === 'nobybit') throw new Error('blocked');
       if (url.includes('/kline')) { const iv = url.match(/interval=(\w+)/)[1]; return { retCode: 0, result: { list: series(iv === 'W' ? 20 : iv === 'D' ? 60 : 200, MS[iv], url.includes('NVDA') ? 182 : 49300) } }; }
+      if (url.includes('/premium-index-price-kline')) { const q = new URL(url).searchParams, a = +q.get('start'), b = +q.get('end'), out = []; for (let t = b; t >= a; t -= H) out.push([String(t), '0', '0', '0', String((Math.floor(t / 864e5) - D0 + 500) * 1e-6)]); if (out.length > 1000) throw new Error('over the limit'); return { retCode: 0, result: { list: out } }; }
       const k = Object.keys(by).find(k => url.includes('/market/' + k));
       const sym = (url.match(/symbol=([A-Z0-9]+)/) || [])[1];
       const r = typeof by[k] === 'function' ? by[k](sym) : by[k];
@@ -64,12 +69,13 @@ function fixtures(mode) {
   };
 }
 
+const day0 = k => new Date((Math.floor(now / 864e5) - k) * 864e5).toISOString().slice(0, 10);
 async function run(mode) {
   const html = fs.readFileSync(path.join(dir, 'index.html'), 'utf8').replace(/<script src="[^"]+"><\/script>/g, '');
   const dom = new JSDOM(html, { url: 'https://votilo.github.io/perp-cockpit/', runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window, errs = [];
   w.addEventListener('error', e => errs.push(e.message));
-  const fx = fixtures(mode);
+  calls = []; const fx = fixtures(mode);
   w.fetch = async url => { try { const body = fx(url); return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) }; } catch (e) { throw new w.TypeError('Failed to fetch'); } };
   w.ResizeObserver = class { observe() {} }; w.innerWidth = 390;
   w.alert = () => {}; w.confirm = () => true; w.scrollTo = () => {}; w.HTMLElement.prototype.scrollIntoView = () => {};
@@ -164,13 +170,38 @@ async function run(mode) {
       t.liq.chg = 12.3; d.querySelector(`#jList [data-e="${t.id}"]`).click(); type('jExit', '51000'); $('jSave').click(); ok(J()[n].exit === 51000 && J()[n].liq.chg === 12.3, 'closing a trade later keeps the reading it was logged with');
       ok(/closed with it, \d+ against it\. Each side needs 20/.test(txt('jLiqBox')), 'too few trades: only a count');
       let csv = ''; Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async s => { csv = s; } }, configurable: true }); $('jCopy').click(); await new Promise(r => setTimeout(r, 20)); const last = csv.trim().split('\n').pop();
-      ok(/liquidity,liquidity_change_bn,liquidity_date/.test(csv) && /,rising,12\.3,\d{4}-\d\d-\d\d$/.test(last), 'CSV carries it');
+      ok(/liquidity,liquidity_change_bn,liquidity_date/.test(csv) && /,rising,12\.3,\d{4}-\d\d-\d\d,/.test(last), 'CSV carries it');
       const imp = async text => { Object.defineProperty($('jImport'), 'files', { value: [{ text: async () => text }], configurable: true }); $('jImport').dispatchEvent(new w.Event('change')); await new Promise(r => setTimeout(r, 20)); };
       const all = J().length; J().splice(0, all); await imp(csv); ok(J().length === all && J()[all - 1].liq.chg === 12.3 && J()[all - 1].liq.dir === 'up', 'and brings it back');
       J().splice(0); await imp('date,symbol,side,entry,stop,exit,qty,fees,r,pnl,tags,reason,target,r_after_costs\n2026-12-01T10:00,BTCUSDT,long,100,99,102,1,0,2,2,old,"kept",103,2'); ok(J().length === 1 && !J()[0].liq && J()[0].why === 'kept' && !/US liquidity/.test(txt('jList')) && txt('jLiqBox') === '', 'an older export and trades without a reading still work');
       d.querySelector('#jList [data-e]').click(); ok(/No liquidity reading/.test(txt('jLiq')), 'an old trade is not given one afterwards'); $('jCancel').click();
       const mkL = (dir, k) => Array.from({ length: 22 }, (_, i) => ({ id: dir + i, date: '2026-12-01T10:00', sym: 'BTCUSDT', side: 'long', entry: 100, stop: 99, exit: i % 3 ? 99 : 100 + k, qty: 1, fees: 0, tags: [], why: '', liq: { dir, chg: 1, asOf: '2026-11-25' } })); J().push(...mkL('up', 4), ...mkL('down', 1)); d.querySelector('nav [data-t=jour]').click();
       ok(/Withit2236%/.test(txt('jLiqBox').replace(/ /g, '')) && /better on average/.test(txt('jLiqBox')) && /luck/.test(txt('jLiqBox')), 'with 20 each side the comparison appears: ' + txt('jLiqBox').slice(0, 150));
+    } type('risk', '16'); }
+  // crowding
+  { const J = () => w.__pc.J(), wait = () => new Promise(r => setTimeout(r, 60)), side = v => d.querySelector(`[data-v=${v}]`).click(), prem = () => calls.filter(u => u.includes('premium-index-price-kline')), L = () => txt('crowdTitle') + ' | ' + txt('crowdSum');
+    J().splice(0); if (nvda) { w.__pc.setSym('NVDA'); await wait(); ok($('d-crowd').hidden, 'stock perps show no crowding line'); type('entry', 182); type('stop', 180); $('toJournal').click(); ok(txt('jCrowd') === '', 'nor in the form'); $('jSave').click(); ok(J().length === 1 && !('cr' in JSON.parse(w.localStorage.getItem('pc-journal-v1'))[0]), 'and nothing is saved with one'); J().splice(0); w.__pc.setSym('SOL'); await wait(); ok($('d-crowd').hidden, 'nor do other coins'); w.__pc.setSym('BTC'); await wait(); }
+    type('entry', 50000); type('stop', 49000); type('target', 54000); side('long'); const verdict = txt('asTitle'), checks = d.querySelectorAll('#checks .chk').length;
+    ok(!$('d-crowd').hidden && ![...d.querySelectorAll('#checks .ct')].some(x => /crowd/i.test(x.textContent)) && !/crowd/i.test(verdict + txt('asWatch')), 'BTC shows it, outside the verdict and the checks');
+    if (mode === 'live') {
+      ok(prem().filter(u => u.includes('BTC')).length === 10 && prem().length === 10, 'a year of hourly history takes 10 calls, once: ' + prem().length); ok(/^Your long is crowded \| BTC premium is higher than 99% of the past year\. Bybit, to \w+ \d+\. Binance says not crowded\.$/.test(L()), 'Bybit first, and it says when Binance disagrees: ' + L());
+      side('short'); ok(/^Your short is not crowded/.test(L()) && /Binance says crowded/.test(L()), 'it follows the side: ' + L()); side('long');
+      ok($('crowdBody').querySelectorAll('tbody tr').length === 2, 'both exchanges in the details'); $('refresh').click(); await wait(); ok(prem().length === 10, 'days already read are not read again');
+      w.__pc.setSym('ETH'); await wait(); ok(prem().length === 20 && /^Your long is crowded \| ETH/.test(L()) && !/says/.test(L()), 'ETH has its own: ' + L()); w.__pc.setSym('BTC'); await wait(); type('entry', 50000); type('stop', 49000); type('target', 54000); }
+    if (mode === 'nobybit') { ok(/^Your long is crowded \| .* Binance, to/.test(L()) && /a day behind/.test(txt('crowdBody')) && /history didn't load/.test(txt('crowdBody')), "Binance's copy stands in, and says it is a day behind: " + L()); ok(new Set(prem().map(u => new URL(u).search)).size === 1, 'the rest of the year is not asked for when Bybit is silent'); }
+    if (mode === 'snapshot') { ok(/out of date/.test(L()) && !/is crowded|not crowded/.test(L()), 'old figures give no reading: ' + L()); $('toJournal').click(); ok(/No crowding reading/.test(txt('jCrowd')), 'the form says so'); $('jSave').click(); ok(J().length === 1 && !J()[0].cr && !/premium at/.test(txt('jList')) && txt('jCrowdBox') === '', 'and nothing is saved'); }
+    else {
+      ok(/not a proven edge/.test(txt('crowdBody')) && $('crowdBody').querySelectorAll('.how li').length >= 6, 'the caveat and the workings open from it');
+      $('toJournal').click(); ok(/^Saved with it: Crowded, premium at 100 of 100 on (Bybit|Binance) to \w+ \d+\.$/.test(txt('jCrowd')), 'the form says what is saved: ' + txt('jCrowd')); $('jSide').value = 'short'; $('jSide').dispatchEvent(new w.Event('input')); ok(/Not crowded/.test(txt('jCrowd')), 'and follows the side there'); $('jSide').value = 'long';
+      $('jSave').click(); const t = J()[0]; ok(t.cr.rank === 1 && t.cr.src === (mode === 'live' ? 'Bybit' : 'Binance') && t.cr.asOf === day0(mode === 'live' ? 1 : 2) && (mode === 'live' ? t.cr.other.src === 'Binance' && t.cr.other.rank < 0.01 : !t.cr.other), 'a trade keeps rank, exchange and date: ' + JSON.stringify(t.cr)); ok(/Crowded, premium at 100 of 100/.test(txt('jList')), 'and shows it');
+      t.cr.rank = 0.7; d.querySelector(`#jList [data-e="${t.id}"]`).click(); type('jExit', '51000'); $('jSave').click(); ok(J()[0].exit === 51000 && J()[0].cr.rank === 0.7, 'closing a trade later keeps the reading it was logged with'); ok(/1 closed crowded, 0 not crowded\. Each side needs 20/.test(txt('jCrowdBox')), 'too few trades: only a count');
+      let csv = ''; Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async s => { csv = s; } }, configurable: true }); $('jCopy').click(); await wait(); const keep = JSON.stringify(J()[0].cr);
+      const imp = async text => { Object.defineProperty($('jImport'), 'files', { value: [{ text: async () => text }], configurable: true }); $('jImport').dispatchEvent(new w.Event('change')); await wait(); };
+      J().splice(0); await imp(csv); ok(J().length === 1 && JSON.stringify(J()[0].cr) === keep, 'CSV carries it out and back: ' + csv.trim().split('\n').pop().split(',').slice(-6).join());
+      J().splice(0); await imp('date,symbol,side,entry,stop,exit,qty,fees,r,pnl,tags,reason,target,r_after_costs,liquidity,liquidity_change_bn,liquidity_date\n2026-12-01T10:00,BTCUSDT,long,100,99,102,1,0,2,2,old,"kept",103,2,rising,10,2026-11-25'); ok(J().length === 1 && !J()[0].cr && J()[0].liq.dir === 'up' && !/premium at/.test(txt('jList')) && txt('jCrowdBox') === '', 'trades and exports from before still work, with no crowding');
+      d.querySelector('#jList [data-e]').click(); ok(/No crowding reading/.test(txt('jCrowd')), 'an old trade is not given one afterwards'); $('jCancel').click();
+      const mk = (rank, k) => Array.from({ length: 22 }, (_, i) => ({ id: 'c' + rank + i, date: '2026-12-01T10:00', sym: 'BTCUSDT', side: 'long', entry: 100, stop: 99, exit: i % 3 ? 99 : 100 + k, qty: 1, fees: 0, tags: [], why: '', cr: { rank, src: 'Bybit', asOf: '2026-11-30' } })); J().push(...mk(0.9, 1), ...mk(0.4, 4)); d.querySelector('nav [data-t=jour]').click();
+      ok(/Crowded2236%/.test(txt('jCrowdBox').replace(/ /g, '')) && /Crowded trades did [\d.]+R worse on average/.test(txt('jCrowdBox')) && /luck/.test(txt('jCrowdBox')), 'with 20 each side the comparison appears: ' + txt('jCrowdBox').slice(0, 170));
     } type('risk', '16'); }
   type('stop', ''); ok(/Add a stop/.test(txt('asTitle')) && $('asBody').hidden, 'no stop: prompt only');
   ok(!/NaN|undefined|Infinity|null/.test(d.body.textContent), 'no broken numbers on the page'); ok(!errs.length, 'no script errors ' + errs.join());

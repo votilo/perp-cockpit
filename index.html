@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Perp cockpit</title>
-<meta name="claude:search" content="A read-only cockpit for planning crypto and stock perpetual futures trades. It sizes a position from entry, stop and risk, estimates the Bybit liquidation price, maps ATR stop zones and key levels from candles, checks whether the reward beats the risk after fees and funding, runs a pre-trade checklist that shows how each result was worked out, shows whether US liquidity is rising or falling, and keeps a trade journal. A trade ticket on top, the answer in a dark panel with a to-scale loss and gain bar, details below, bottom tab bar; like a trading calculator and setup planner.">
+<meta name="claude:search" content="A read-only cockpit for planning crypto and stock perpetual futures trades. It sizes a position from entry, stop and risk, estimates the Bybit liquidation price, maps ATR stop zones and key levels from candles, checks whether the reward beats the risk after fees and funding, runs a pre-trade checklist that shows how each result was worked out, shows whether US liquidity is rising or falling and whether a BTC or ETH trade is on the crowded side, and keeps a trade journal. A trade ticket on top, the answer in a dark panel with a to-scale loss and gain bar, details below, bottom tab bar; like a trading calculator and setup planner.">
 <meta name="description" content="Read-only perpetual futures cockpit: position sizing and Bybit liquidation price, funding carry across venues, positioning, and a trade journal kept in your browser.">
 <meta name="theme-color" content="#06222e">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -130,6 +130,7 @@ summary::-webkit-details-marker{display:none}
 summary::after{content:"";flex:none;width:8px;height:8px;margin-right:4px;border:solid var(--soft);border-width:0 2px 2px 0;transform:rotate(45deg) translate(-2px,-2px)}
 details[open]>summary::after{transform:rotate(225deg) translate(-2px,-2px)}
 .liq{margin-top:12px;border-bottom:1px solid var(--line)}
+.liq+.liq{margin-top:0;border-top:0}
 .rows{margin-top:20px}
 .rows .sec{margin-bottom:8px}
 .row{border-top:1px solid var(--line)}
@@ -263,6 +264,7 @@ svg.chartc{height:320px}.jstats{grid-template-columns:repeat(4,1fr)}
       </div>
 
       <details class="row liq" id="d-liq"><summary><span><span id="liqTitle">US liquidity</span><small id="liqSum">Reading the figures…</small></span></summary><div id="liqBody"></div></details>
+      <details class="row liq" id="d-crowd"><summary><span><span id="crowdTitle">Crowding</span><small id="crowdSum">Reading the figures…</small></span></summary><div id="crowdBody"></div></details>
 
       <div id="chartHome">
         <div class="chartbox" id="chartBox">
@@ -321,20 +323,22 @@ svg.chartc{height:320px}.jstats{grid-template-columns:repeat(4,1fr)}
         <label class="wide">Tags<input id="jTags" placeholder="breakout, CPI"></label>
         <label class="wide">Date<input id="jDate" type="datetime-local"></label>
         <p class="note wide" id="jLiq"></p>
+        <p class="note wide" id="jCrowd"></p>
       </div>
       <div class="btns"><button class="btn main" id="jSave" type="button">Save trade</button><button class="btn" id="jCancel" type="button">Cancel</button></div>
     </div>
     <div id="jList" style="margin-top:14px"></div>
     <div id="jTagBox"></div>
     <div id="jLiqBox"></div>
+    <div id="jCrowdBox"></div>
     <details class="row" id="d-backup" style="margin-top:20px"><summary><span>Back up or move your trades<small>Trades are saved only in this browser, on this device</small></span></summary><div>
       <div class="btns" style="margin-top:0"><button class="btn" id="jExport" type="button">Export CSV</button><button class="btn" id="jCopy" type="button">Copy CSV</button><label class="btn">Import CSV<input id="jImport" type="file" accept=".csv,text/csv" hidden></label></div>
     </div></details>
   </section>
 
-  <footer>Public market data from Bybit, OKX, Bitget, Deribit and Binance. US liquidity from Federal Reserve figures on FRED, saved weekly. No keys, no orders. Liquidation prices are estimates from Bybit's published formula; the position tab on Bybit is the final word. For information only, not investment advice.<div id="chips"></div></footer>
+  <footer>Public market data from Bybit, OKX, Bitget, Deribit and Binance. US liquidity from Federal Reserve figures on FRED, saved weekly. Crowding from Bybit's and Binance's premium index. No keys, no orders. Liquidation prices are estimates from Bybit's published formula; the position tab on Bybit is the final word. For information only, not investment advice.<div id="chips"></div></footer>
 </main>
-<script src="calc.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script src="calc.js?v=5"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

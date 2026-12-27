@@ -1,0 +1,33 @@
+name: Crowding figures
+
+# Binance publishes each day's file between about 08:00 and 11:00 UTC the next day.
+on:
+  schedule:
+    - cron: "20 9 * * *"
+    - cron: "40 11 * * *"
+    - cron: "40 15 * * *"       # in case a file or a run was late
+  workflow_dispatch:
+  push:
+    paths: ["tools/update-crowding.js", ".github/workflows/crowding.yml"]
+
+permissions:
+  contents: write
+
+concurrency: crowding
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: node tools/update-crowding.js
+      - name: Save if the figures changed
+        run: |
+          git add crowding.json
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Crowding figures"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push
