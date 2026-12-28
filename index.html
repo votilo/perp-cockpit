@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Perp cockpit</title>
-<meta name="claude:search" content="A read-only cockpit for planning crypto and stock perpetual futures trades. It sizes a position from entry, stop and risk, estimates the Bybit liquidation price, maps ATR stop zones and key levels from candles, checks whether the reward beats the risk after fees and funding, runs a pre-trade checklist that shows how each result was worked out, shows whether US liquidity is rising or falling and whether a BTC or ETH trade is on the crowded side, and keeps a trade journal. A trade ticket on top, the answer in a dark panel with a to-scale loss and gain bar, details below, bottom tab bar; like a trading calculator and setup planner.">
+<meta name="claude:search" content="A read-only cockpit for planning crypto and stock perpetual futures trades. It sizes a position from entry, stop and risk, estimates the Bybit liquidation price, maps ATR stop zones and key levels from candles, checks whether the reward beats the risk after fees and funding, applies loss rules to BTC and ETH (size, 5-day stop, leverage limit, entry in two parts), runs a pre-trade checklist that shows how each result was worked out, shows whether US liquidity is rising or falling and whether a BTC or ETH trade is on the crowded side, and keeps a trade journal. A trade ticket on top, the answer in a dark panel with a to-scale loss and gain bar, details below, bottom tab bar; like a trading calculator and setup planner.">
 <meta name="description" content="Read-only perpetual futures cockpit: position sizing and Bybit liquidation price, funding carry across venues, positioning, and a trade journal kept in your browser.">
 <meta name="theme-color" content="#06222e">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -100,6 +100,10 @@ main{max-width:1120px;margin:0 auto;padding:10px 16px calc(84px + env(safe-area-
 .facts dt{color:var(--mist)}
 .facts dd{text-align:right;font-weight:600;font-family:var(--num);font-size:17px;font-variant-numeric:tabular-nums}
 .facts dd small{display:block;font:400 13px/1.3 var(--text);color:var(--mist)}
+.seg.parts{margin-top:8px}
+.parts2{margin-top:14px;font-size:15px}.parts2 h3{font:600 16px/1.3 var(--text)}
+.parts2 th,.parts2 td{border-color:#ffffff2e;padding:6px 0 6px 8px}.parts2 th,.parts2 td:first-child{color:var(--mist)}.parts2 th:first-child,.parts2 td:first-child{padding-left:0}
+.parts2 p{margin-top:8px;color:var(--mist)}.parts2 b{color:#fff}
 .watch{margin-top:14px}
 .watch h3{font:600 16px/1.3 var(--text)}
 .w{display:flex;gap:10px;margin-top:10px;font-size:15px;line-height:1.35}
@@ -181,6 +185,7 @@ label.btn{display:inline-flex;align-items:center;cursor:pointer}
 .trade .a{display:flex;justify-content:space-between;gap:12px;font-weight:600}
 .trade .a span:last-child{font-family:var(--num);font-size:17px;white-space:nowrap}
 .trade p{font-size:14px;color:var(--soft)}
+.trade .keep{margin-top:6px;color:var(--ink)}
 .trade .btns{margin-top:8px}
 #jMsg{margin-top:10px;font-weight:600}
 footer{margin-top:28px;font-size:13px;color:var(--soft)}
@@ -233,6 +238,7 @@ svg.chartc{height:320px}.jstats{grid-template-columns:repeat(4,1fr)}
         <div id="targetZones"></div>
       </div>
       <div class="field"><label for="risk">Risk<small id="riskHint"></small></label><input id="risk" inputmode="decimal" autocomplete="off" value="100"><button class="aux" id="riskUnit" aria-label="Switch risk between USDT and percent of account" type="button">USDT</button></div>
+      <div class="seg parts" role="group" aria-label="Entry" id="partSeg" hidden><button data-v="two" aria-pressed="true" type="button">Two parts</button><button data-v="one" aria-pressed="false" type="button">All at once</button></div>
       <details class="settings" id="settings"><summary><span id="setLine"></span></summary>
         <div class="set">
           <label>Account (USDT)<input id="account" inputmode="decimal" value="2000"></label>
@@ -258,11 +264,13 @@ svg.chartc{height:320px}.jstats{grid-template-columns:repeat(4,1fr)}
         <div class="acts" id="asAct"></div>
         <div id="asBody" hidden>
           <dl class="facts" id="asFacts"></dl>
+          <div class="parts2" id="asParts" hidden></div>
           <div class="watch" id="asWatch"></div>
           <div class="acts"><button class="main" id="toJournal" type="button">Log this setup</button><button id="allChecks" type="button">See all checks</button></div>
         </div>
       </div>
 
+      <details class="row liq" id="d-rules" hidden><summary><span><span>Your loss rules</span><small id="rulesSum"></small></span></summary><div id="rulesBody"></div></details>
       <details class="row liq" id="d-liq"><summary><span><span id="liqTitle">US liquidity</span><small id="liqSum">Reading the figures…</small></span></summary><div id="liqBody"></div></details>
       <details class="row liq" id="d-crowd"><summary><span><span id="crowdTitle">Crowding</span><small id="crowdSum">Reading the figures…</small></span></summary><div id="crowdBody"></div></details>
 
@@ -324,6 +332,7 @@ svg.chartc{height:320px}.jstats{grid-template-columns:repeat(4,1fr)}
         <label class="wide">Date<input id="jDate" type="datetime-local"></label>
         <p class="note wide" id="jLiq"></p>
         <p class="note wide" id="jCrowd"></p>
+        <p class="note wide" id="jAdd"></p>
       </div>
       <div class="btns"><button class="btn main" id="jSave" type="button">Save trade</button><button class="btn" id="jCancel" type="button">Cancel</button></div>
     </div>
@@ -338,7 +347,7 @@ svg.chartc{height:320px}.jstats{grid-template-columns:repeat(4,1fr)}
 
   <footer>Public market data from Bybit, OKX, Bitget, Deribit and Binance. US liquidity from Federal Reserve figures on FRED, saved weekly. Crowding from Bybit's and Binance's premium index. No keys, no orders. Liquidation prices are estimates from Bybit's published formula; the position tab on Bybit is the final word. For information only, not investment advice.<div id="chips"></div></footer>
 </main>
-<script src="calc.js?v=5"></script>
-<script src="app.js?v=5"></script>
+<script src="calc.js?v=6"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

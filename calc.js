@@ -265,6 +265,46 @@
   const crowdedTrade = t => t.cr ? isCrowded(t.side, t.cr.rank) : null;
   const crowdRecord = trades => splitRecord(trades, crowdedTrade);
 
+  // ---------- loss rules for BTC and ETH, from the loss rules test ----------
+  const RULES = { risk: 0.005, both: 0.01, first: 0.3, lev: 75, patience: 12, days: 5 };
+  /* Just beyond the 5-day low (long) or high (short): 0.1% past it, from the last 30 finished 4h candles, and at least one 4h ATR from entry. */
+  function fiveDayStop(side, E, c4, atr4) {
+    const c = (c4 || []).slice(-RULES.days * 6); if (!(E > 0) || !(atr4 > 0) || c.length < RULES.days * 6) return null;
+    const dir = side === 'long' ? 1 : -1, bar = c.reduce((a, b) => dir > 0 ? (b.l < a.l ? b : a) : (b.h > a.h ? b : a)), ext = dir > 0 ? bar.l : bar.h, x = ext * (1 - dir * 0.001), y = E - dir * atr4;
+    const px = dir > 0 ? Math.min(x, y) : Math.max(x, y); return px > 0 ? { px, ext, at: bar.t, byAtr: px !== x } : null;
+  }
+  /* The whole plan in one or two parts. risk = all you would lose at the stop, fees included. In two parts, 30% of it goes on now and 70% once price
+     has moved your way by the stop distance; both parts leave at the first stop. The highest leverage is 75 / stop distance in %, measured from the
+     average entry once both parts are on, and never so high that liquidation sits closer than the stop. */
+  function lossRules(p) {
+    const { side, entry: E, stop: S, risk: R, lev: L } = p, dir = side === 'long' ? 1 : -1, d = dir * (E - S), fee = p.fee || 0;
+    if (!(E > 0) || !(S > 0) || !(d > 0) || !(R > 0) || !(L >= 1)) return null;
+    const auto = p.tiers && p.tiers.length && p.mmrAuto !== false, tier = N => auto ? pickTier(p.tiers, N) : null;
+    const part = (e, r) => { const q = floorStep(r / (dir * (e - S) + fee * (e + S)), p.qtyStep); return { px: e, qty: q, notional: q * e, margin: q * e / L, loss: q * (dir * (e - S) + fee * (e + S)) }; };
+    const see = (e, Q) => { const N = Q * e, t = tier(N), mmr = t ? t.mmr : fin(p.mmr) ? p.mmr : 0.005, ded = fin(p.dedOverride) ? p.dedOverride : t ? t.ded : p.ded || 0;
+      const liq = p.mode === 'cross' ? liqCross(side, e, Q, p.account, mmr, ded, fee) : liqIsolated(side, e, Q, L, mmr, ded), pc = dir * (e - S) / e * 100;
+      const cap = Math.min(RULES.lev / pc, levAtStop(side, e, S, Q, mmr, ded) * 0.9, t && t.maxLev || Infinity);
+      return { entry: e, qty: Q, notional: N, margin: N / L, stopPct: pc, liq, liqFirst: dir * (liq - S) >= 0, cap: Math.max(1, Math.floor(cap + 1e-6)) }; };
+    const A = E + dir * d, two = p.parts !== false && A > 0, first = part(E, two ? RULES.first * R : R), out = { two, risk: R, first, add: null, loss: first.loss, now: null, all: null };
+    if (!(first.qty > 0)) return Object.assign(out, { small: true });
+    out.now = out.all = see(E, first.qty);
+    if (two) { const add = part(A, (1 - RULES.first) * R); out.add = add; if (!(add.qty > 0)) return Object.assign(out, { small: true });
+      const Q = first.qty + add.qty; out.all = see((first.notional + add.notional) / Q, Q); out.loss = first.loss + add.loss; }
+    if (p.minQty > 0 && (first.qty < p.minQty * (1 - 1e-9) || (out.add && out.add.qty < p.minQty * (1 - 1e-9)))) out.small = true;
+    return out;
+  }
+  /* The add that belongs to a first part already sized: 70% of the risk where the first part is 30%. */
+  function addFor(side, E, S, qty, fee) {
+    const dir = side === 'long' ? 1 : -1, d = dir * (E - S), A = E + dir * d; if (!(d > 0) || !(A > 0) || !(qty > 0)) return null;
+    const r = qty * (d + fee * (E + S)) * (1 - RULES.first) / RULES.first; return { px: A, qty: r / (2 * d + fee * (A + S)) };
+  }
+  /* What an open trade still loses if its stop hits, fees and any add still to come included. A stop past entry risks nothing. null = no size saved. */
+  function openRisk(t, fee) {
+    if (t.exit > 0) return 0; if (!(t.qty > 0) || !(t.entry > 0) || !(t.stop > 0)) return null;
+    const dir = t.side === 'short' ? -1 : 1, one = (e, q) => Math.max(0, q * (dir * (e - t.stop) + fee * (e + t.stop)));
+    return one(t.entry, t.qty) + (t.add && t.add.qty > 0 ? one(t.add.px, t.add.qty) : 0);
+  }
+
   // ---------- setup analysis ----------
   // Candles: [{t,o,h,l,c}] ascending. The newest bar is still forming, so ATR and swings use closed bars only.
   function atr(c, n) {
@@ -349,6 +389,12 @@
       const px = E - dir * m * atrV;
       stopZ({ px, label: `${m} ATR`, why: [`${tf} ATR(14) = ${o.fmt(atrV)}`, `entry ${o.fmt(E)} ${dir > 0 ? '−' : '+'} ${m} × ${o.fmt(atrV)} = ${o.fmt(px)}`, `Rule: a stop ${m} average ${tf} range${m === 1 ? '' : 's'} away is outside one candle of ordinary movement.`], lead: m === 2 && (tf === '15m' || tf === '1h') });
     }
+    if (o.five) {                                   // BTC and ETH: the 5-day stop comes first
+      const v = o.five, hi = dir > 0 ? 'low' : 'high';
+      for (const z of res.stopZones) z.lead = false;
+      stopZ({ px: v.px, label: `Just beyond the 5-day ${hi}`, five: true, lead: true, why: [`5-day ${hi}: ${o.fmt(v.ext)} (${o.when(v.at)}), from the last 30 finished 4h candles`, `0.1% beyond it = ${o.fmt(v.ext * (1 - dir * 0.001))}${v.byAtr ? `, which is closer than one 4h ATR (${o.fmt(o.atr4)}), so the stop goes one ATR from entry: ${o.fmt(v.px)}` : ''}`,
+        'Sensible, not proven better. None of the 11 stop positions tested beat another, but having no stop cost about 330 per 100 planned on the trades that lost.', 'Set it on Bybit when you enter, and never move it further away.'] });
+    }
     const buf = 0.25 * atrV;
     const behind = lv.filter(l => l.kind !== 'round' && (dir > 0 ? l.px < E : l.px > E)).sort((a, b) => dir > 0 ? b.px - a.px : a.px - b.px);
     // the two nearest levels whose stop is at least 1 ATR away: closer ones mostly pay fees
@@ -376,6 +422,6 @@
     return res;
   }
 
-  const api = { fundingCount, fundingPerCoin, netTrade, targetForNet, ncdf, reach, twoBarrier, runChance, longestRun, runDrop, riskForDrop, exitPlans, similarTrades, MIN_SAMPLE, liquidityAt, withLiquidity, liquidityRecord, crowdAt, isCrowded, crowdedTrade, crowdRecord, atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
+  const api = { fundingCount, fundingPerCoin, netTrade, targetForNet, ncdf, reach, twoBarrier, runChance, longestRun, runDrop, riskForDrop, exitPlans, similarTrades, MIN_SAMPLE, liquidityAt, withLiquidity, liquidityRecord, crowdAt, isCrowded, crowdedTrade, crowdRecord, RULES, fiveDayStop, lossRules, addFor, openRisk, atr, realisedVol, pivots, roundStep, levels, analyse, normTiers, pickTier, liqIsolated, liqCross, levAtStop, plan, carry, annualise, tradeStats, journalStats, floorStep };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.PC = api;
 })(typeof window !== 'undefined' ? window : this);
